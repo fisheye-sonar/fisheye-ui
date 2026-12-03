@@ -103,6 +103,61 @@ class TestCreateJob:
         assert res.status_code == 201
         assert res.json()["output_dir"] == suggested
 
+    def test_quoted_paths_are_unquoted(self, client, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "fisheye.runner.run_job",
+            lambda config, job_id, configure_logging=True: None,
+        )
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        output_dir = tmp_path / "custom-out"
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                f'"{input_file}"',
+                output_dir=f'  "{output_dir}" ',
+                platform={"model": {"device": "cpu", "weights": '"/w/custom.pt"'}},
+            ),
+        )
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == str(output_dir)
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["input_path"] == str(input_file)
+        assert config["platform"]["model"]["weights"] == "/w/custom.pt"
+
+    def test_blank_output_dir_falls_back_to_default(
+        self, client, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "fisheye.runner.run_job",
+            lambda config, job_id, configure_logging=True: None,
+        )
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post("/jobs", json=_job_body(input_file, output_dir=' "" '))
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == str(tmp_path)
+
+    def test_missing_input_returns_400(self, client, tmp_path):
+        res = client.post("/jobs", json=_job_body(tmp_path / "nope.aris"))
+        assert res.status_code == 400
+        assert "not found" in res.json()["detail"]
+
+    def test_blank_input_returns_400(self, client):
+        res = client.post("/jobs", json=_job_body('  ""  '))
+        assert res.status_code == 400
+
+    def test_output_dir_that_is_a_file_returns_400(self, client, tmp_path):
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        res = client.post(
+            "/jobs", json=_job_body(input_file, output_dir=str(input_file))
+        )
+        assert res.status_code == 400
+        assert "not a folder" in res.json()["detail"]
+
 
 class TestGetJob:
     def test_not_found_returns_404(self, client):

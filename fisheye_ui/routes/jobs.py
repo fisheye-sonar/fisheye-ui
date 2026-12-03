@@ -46,7 +46,22 @@ async def create_job(request: JobCreateRequest, http_request: Request):
             detail=f"This account has reached its limit of {usage.MAX_JOBS_PER_USER} jobs.",
         )
 
+    if not request.input_path:
+        raise HTTPException(
+            status_code=400, detail="Select an input file or folder before starting."
+        )
     input_path = Path(request.input_path)
+    if not input_path.exists():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Input file or folder not found: {request.input_path}",
+        )
+    if request.output_dir and Path(request.output_dir).is_file():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Output folder is a file, not a folder: {request.output_dir}",
+        )
+
     # Mirrors job_manager._run's own output_dir fallback so this check looks
     # in the same place the pipeline will actually read/write.
     output_dir = Path(
