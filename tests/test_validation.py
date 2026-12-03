@@ -12,9 +12,13 @@ from fisheye_ui.validation import unquote_path
         ("/data/clip.aris\n", "/data/clip.aris"),
         ('" /data/clip.aris "', "/data/clip.aris"),
         ("/data/clip.aris", "/data/clip.aris"),
-        # Mismatched or lone quotes are left alone rather than guessed at.
-        ("\"/data/clip.aris'", "\"/data/clip.aris'"),
-        ('"', '"'),
+        # Unpaired or mismatched quotes, e.g. from a partial copy/paste.
+        ('/data/out"', "/data/out"),
+        ('"/data/out', "/data/out"),
+        ("\"/data/clip.aris'", "/data/clip.aris"),
+        # Quotes inside the path are part of the name and are kept.
+        ("/data/Bob's clips/clip.aris", "/data/Bob's clips/clip.aris"),
+        ('"', ""),
         ('""', ""),
         ("", ""),
     ],
