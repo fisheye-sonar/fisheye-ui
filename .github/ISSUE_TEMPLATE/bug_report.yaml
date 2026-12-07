@@ -4,7 +4,7 @@ title: "[Bug]: "
 labels: ["bug", "triage"]
 projects: ["fisheye-ui"]
 assignees:
-  - madivanhorn
+  - mahobley
 type: bug
 body:
   - type: markdown
