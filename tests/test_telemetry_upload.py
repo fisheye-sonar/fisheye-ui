@@ -11,7 +11,12 @@ import pytest
 from fisheye_ui import telemetry_settings, telemetry_upload
 from fisheye_ui.enums import JobStatus, TelemetryChoice
 from fisheye_ui.job_manager import JobManager
-from fisheye_ui.schemas import TelemetryContact, TelemetryPayload, TelemetrySettings
+from fisheye_ui.schemas import (
+    FileTrackStats,
+    TelemetryContact,
+    TelemetryPayload,
+    TelemetrySettings,
+)
 
 URL = "https://telemetry.example/"
 LAMBDA_SOURCE = (
@@ -214,6 +219,41 @@ class TestUploadIfDue:
         assert len(receiver.batches[0]) == 2
         assert _outbox() == []
         assert _state() == {"last_upload_at": NOW.isoformat()}
+
+    def test_nan_stats_sent_as_null(self, receiver):
+        """A file with no counted fish gets NaN bbox width stats from fisheye,
+        which httpx refuses to send - they must go out as null instead."""
+        _choose(TelemetryChoice.ANONYMOUS)
+        nan_stats = FileTrackStats(
+            file_index=0,
+            num_tracks=0,
+            num_counts=0,
+            avg_bbox_width_meters=float("nan"),
+            median_bbox_width_meters=float("nan"),
+            std_bbox_width_meters=float("inf"),
+        )
+        telemetry_upload.enqueue(_payload(track_stats=[nan_stats]))
+
+        assert telemetry_upload.upload_if_due(receiver.client(), NOW) is True
+        stats = receiver.batches[0][0]["track_stats"][0]
+        assert stats["avg_bbox_width_meters"] is None
+        assert stats["median_bbox_width_meters"] is None
+        assert stats["std_bbox_width_meters"] is None
+        assert _outbox() == []
+
+    def test_nan_in_already_queued_report_is_sent_as_null(self, receiver):
+        """Reports queued with a raw NaN (before enqueue cleaned them) must
+        not block the outbox forever."""
+        _choose(TelemetryChoice.ANONYMOUS)
+        report = _payload().model_dump(mode="json")
+        report["distance_offset"] = float("nan")
+        outbox = telemetry_upload.TELEMETRY_OUTBOX_DIR
+        outbox.mkdir(parents=True, exist_ok=True)
+        (outbox / f"{report['job_id']}.json").write_text(json.dumps(report))
+
+        assert telemetry_upload.upload_if_due(receiver.client(), NOW) is True
+        assert receiver.batches[0][0]["distance_offset"] is None
+        assert _outbox() == []
 
     def test_anonymous_reports_have_no_contact(self, receiver):
         self._queue()

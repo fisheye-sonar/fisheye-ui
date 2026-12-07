@@ -16,6 +16,7 @@ only added to reports as they're sent, never stored in the outbox.
 """
 
 import json
+import math
 import os
 import random
 import threading
@@ -76,6 +77,23 @@ def _write_json_atomic(path, data) -> None:
     os.replace(tmp_path, path)
 
 
+def _json_safe(value):
+    """Replace NaN/infinity with None, recursively.
+
+    FishEye logs NaN bbox width stats for a file with no counted fish (the
+    mean/median/std of an empty list). json.dump writes NaN without
+    complaint, but httpx refuses to send it, so a report holding one would
+    fail every upload, and block every report queued behind it."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+
+    return value
+
+
 def enqueue(payload: TelemetryPayload) -> None:
     """Add a finished job's report to the outbox if the user is opted in.
     Called from JobManager._run; never raises, since telemetry must never
@@ -83,7 +101,7 @@ def enqueue(payload: TelemetryPayload) -> None:
     try:
         if not _opted_in(telemetry_settings.load()):
             return
-        data = payload.model_dump(mode="json", exclude={"contact"})
+        data = _json_safe(payload.model_dump(mode="json", exclude={"contact"}))
         with _files_lock:
             _write_json_atomic(TELEMETRY_OUTBOX_DIR / f"{payload.job_id}.json", data)
             _prune_outbox()
@@ -257,7 +275,8 @@ def upload_if_due(
         reports = []
         for path in files:
             try:
-                report = json.loads(path.read_text())
+                # Also cleans reports queued before _json_safe existed.
+                report = _json_safe(json.loads(path.read_text()))
             except (OSError, json.JSONDecodeError):
                 path.unlink(missing_ok=True)
                 continue
@@ -307,7 +326,7 @@ def upload_if_due(
         )
         return True
     except Exception:
-        logger.warning("telemetry_upload_failed")
+        logger.warning("telemetry_upload_failed", exc_info=True)
         return False
     finally:
         _upload_lock.release()
