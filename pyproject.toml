@@ -17,6 +17,8 @@ torch = [
 ]
 ultralytics = "8.3.74"
 pre-commit = "^4.6.1"
+truststore = "^0.10.5"
+certifi = "^2026.11.20"
 
 [[tool.poetry.source]]
 name = "pytorch-cu124"

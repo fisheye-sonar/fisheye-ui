@@ -19,13 +19,16 @@ import json
 import math
 import os
 import random
+import ssl
 import threading
 import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
+import certifi
 import httpx
 import structlog
+import truststore
 
 from fisheye_ui import telemetry_settings
 from fisheye_ui.enums import TelemetryChoice
@@ -61,6 +64,56 @@ REQUEST_TIMEOUT_SECONDS = 30
 _upload_lock = threading.Lock()
 # Guards writes to the outbox dir and state file.
 _files_lock = threading.Lock()
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Verify the receiver's certificate against the operating system's own
+    certificate store (Windows certificate store, macOS Keychain) rather than
+    httpx's default, certifi's bundled list.
+
+    Networks that inspect HTTPS traffic (common at agencies and
+    institutions) re-sign it with their own root certificate, which IT
+    installs into the OS store but which certifi has never heard of, so with
+    certifi every upload there fails with CERTIFICATE_VERIFY_FAILED. Those
+    failures are only recorded locally, so nobody would ever find out."""
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _certifi_ssl_context() -> ssl.SSLContext:
+    """Fallback for when the OS store rejects the receiver's certificate:
+    certifi's bundled list of public certificate authorities.
+
+    Windows normally downloads a missing root certificate on demand, but
+    locked-down (e.g. agency-managed) machines can have that turned off by
+    policy, leaving the OS store without the root our receiver's
+    certificate chains to. The receiver's certificate is issued by a public
+    authority that certifi always includes. Still fully verified - this is
+    a second list of trusted roots, not a way around checking."""
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _new_client(verify: ssl.SSLContext) -> httpx.Client:
+    return httpx.Client(
+        timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=True, verify=verify
+    )
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    """Whether an httpx error was caused by certificate verification
+    failing. httpx wraps the underlying ssl error, so walk its causes."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Short reason for a failed upload, for telemetry_state.json and the
+    log. Only describes the connection, never report contents."""
+    return f"{type(exc).__name__}: {exc}"[:300]
 
 
 def _opted_in(settings) -> bool:
@@ -206,32 +259,48 @@ def _server_retry_after(response: httpx.Response) -> Optional[float]:
 
 
 def _send_batch(
-    client: httpx.Client, url: str, batch: List[Tuple]
-) -> Tuple[bool, Optional[float]]:
+    client: httpx.Client,
+    url: str,
+    batch: List[Tuple],
+    fallback_client: Optional[httpx.Client] = None,
+) -> Tuple[bool, Optional[float], Optional[str]]:
     """Send one batch and delete the reports the server confirmed (or
     permanently rejected) from the outbox.
 
-    Returns (succeeded, server_retry_after). A batch counts as succeeded if
-    the server answered it - reports it couldn't store (status "error")
-    stay in the outbox for the next upload either way.
+    Returns (succeeded, server_retry_after, error). A batch counts as
+    succeeded if the server answered it - reports it couldn't store
+    (status "error") stay in the outbox for the next upload either way.
+    error is a short reason when it didn't succeed.
+
+    If the OS certificate store rejects the receiver's certificate, the
+    batch is retried once with fallback_client (see _certifi_ssl_context).
     """
+    body = {"reports": [report for _, report in batch]}
     try:
-        response = client.post(url, json={"reports": [report for _, report in batch]})
-    except httpx.HTTPError:
-        return False, None
+        response = client.post(url, json=body)
+    except httpx.HTTPError as exc:
+        if fallback_client is None or not _is_cert_error(exc):
+            return False, None, _describe_error(exc)
+        logger.info(
+            "telemetry_upload_retrying_with_certifi", error=_describe_error(exc)
+        )
+        try:
+            response = fallback_client.post(url, json=body)
+        except httpx.HTTPError as fallback_exc:
+            return False, None, _describe_error(fallback_exc)
 
     if response.status_code == 413 and len(batch) == 1:
         # Too big to ever be accepted - drop it instead of retrying forever.
         batch[0][0].unlink(missing_ok=True)
         logger.warning("telemetry_report_dropped", reason="too_large")
-        return True, None
+        return True, None, None
     if response.status_code != 200:
-        return False, _server_retry_after(response)
+        return False, _server_retry_after(response), f"HTTP {response.status_code}"
 
     try:
         results = response.json()["results"]
     except (ValueError, KeyError, TypeError):
-        return False, None
+        return False, None, "unexpected response from receiver"
 
     # Results come back in the same order as the reports were sent, so
     # they're matched by position rather than by job_id.
@@ -243,14 +312,19 @@ def _send_batch(
             # Malformed in a way retrying won't fix.
             path.unlink(missing_ok=True)
             logger.warning("telemetry_report_dropped", reason="rejected")
-    return True, None
+    return True, None, None
 
 
 def upload_if_due(
-    client: Optional[httpx.Client] = None, now: Optional[datetime] = None
+    client: Optional[httpx.Client] = None,
+    now: Optional[datetime] = None,
+    fallback_client: Optional[httpx.Client] = None,
 ) -> bool:
     """Upload everything in the outbox if the user is opted in and an upload
-    is due. Returns whether an upload was attempted. Never raises."""
+    is due. Returns whether an upload was attempted. Never raises.
+
+    client/fallback_client are for tests. Left out, uploads verify against
+    the OS certificate store, falling back to certifi (see _send_batch)."""
     if not _upload_lock.acquire(blocking=False):
         return False  # another check is already uploading
     try:
@@ -286,10 +360,10 @@ def upload_if_due(
             reports.append((path, report))
 
         own_client = client is None
-        client = client or httpx.Client(
-            timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=True
-        )
-        succeeded, server_retry_after = True, None
+        if own_client:
+            client = _new_client(_ssl_context())
+            fallback_client = _new_client(_certifi_ssl_context())
+        succeeded, server_retry_after, error = True, None, None
         try:
             for batch in _batches(reports):
                 # Re-checked per batch so opting out mid-upload stops it -
@@ -297,12 +371,15 @@ def upload_if_due(
                 # reports were read before that.
                 if not _opted_in(telemetry_settings.load()):
                     return True
-                succeeded, server_retry_after = _send_batch(client, url, batch)
+                succeeded, server_retry_after, error = _send_batch(
+                    client, url, batch, fallback_client
+                )
                 if not succeeded:
                     break
         finally:
             if own_client:
                 client.close()
+                fallback_client.close()
 
         with _files_lock:
             if succeeded:
@@ -312,17 +389,20 @@ def upload_if_due(
                 state = {
                     **state,
                     "failures": failures,
+                    "last_error": error,
                     "retry_after": (
                         now + _retry_delay(failures, server_retry_after)
                     ).isoformat(),
                 }
             _write_json_atomic(TELEMETRY_STATE_PATH, state)
 
-        # Counts only - never report contents or contact details.
-        logger.info(
+        # Counts and the connection error only - never report contents or
+        # contact details.
+        (logger.info if succeeded else logger.warning)(
             "telemetry_upload",
             succeeded=succeeded,
             pending=len(_outbox_files()),
+            error=error,
         )
         return True
     except Exception:

@@ -1,12 +1,14 @@
 import json
 import os
 import re
+import ssl
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
+import truststore
 
 from fisheye_ui import telemetry_settings, telemetry_upload
 from fisheye_ui.enums import JobStatus, TelemetryChoice
@@ -86,6 +88,21 @@ class Receiver:
 
     def client(self):
         return httpx.Client(transport=httpx.MockTransport(self.handler))
+
+
+def _cert_rejecting_client():
+    """A client whose connections fail certificate verification, wrapped
+    the way httpx wraps the underlying ssl error."""
+
+    def handler(request):
+        try:
+            raise ssl.SSLCertVerificationError(
+                1, "certificate verify failed: unable to get local issuer certificate"
+            )
+        except ssl.SSLError as exc:
+            raise httpx.ConnectError(str(exc)) from exc
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
 
 
 @pytest.fixture
@@ -255,6 +272,29 @@ class TestUploadIfDue:
         assert receiver.batches[0][0]["distance_offset"] is None
         assert _outbox() == []
 
+    def test_default_client_verifies_with_os_certificate_store(
+        self, receiver, monkeypatch
+    ):
+        """Without an injected client, uploads must trust the OS certificate
+        store (truststore), not just certifi - see _ssl_context."""
+        self._queue()
+        created = []
+        real_client = httpx.Client
+
+        def fake_client(**kwargs):
+            created.append(kwargs)
+            return real_client(transport=httpx.MockTransport(receiver.handler))
+
+        monkeypatch.setattr(telemetry_upload.httpx, "Client", fake_client)
+
+        assert telemetry_upload.upload_if_due(now=NOW) is True
+        primary, fallback = created
+        assert isinstance(primary["verify"], truststore.SSLContext)
+        # certifi fallback - still verifying, just against a second list.
+        assert not isinstance(fallback["verify"], truststore.SSLContext)
+        assert fallback["verify"].verify_mode == ssl.CERT_REQUIRED
+        assert _outbox() == []
+
     def test_anonymous_reports_have_no_contact(self, receiver):
         self._queue()
 
@@ -297,9 +337,58 @@ class TestUploadIfDue:
         assert len(_outbox()) == 1
         state = _state()
         assert state["failures"] == 1
+        assert state["last_error"] == "ConnectError: offline"
         retry_after = datetime.fromisoformat(state["retry_after"])
         assert NOW + timedelta(hours=1) <= retry_after <= NOW + timedelta(hours=1.1)
         assert "last_upload_at" not in state
+
+    def test_http_error_status_recorded(self, monkeypatch):
+        monkeypatch.setenv("FISHEYE_UI_TELEMETRY_URL", URL)
+        self._queue()
+
+        telemetry_upload.upload_if_due(Receiver(status_code=500).client(), NOW)
+
+        assert _state()["last_error"] == "HTTP 500"
+
+    def test_cert_rejected_by_os_store_retries_with_certifi(self, receiver):
+        """A machine whose OS store lacks the receiver's root (e.g. root
+        auto-update turned off by policy) still uploads via certifi."""
+        self._queue()
+
+        assert (
+            telemetry_upload.upload_if_due(
+                _cert_rejecting_client(), NOW, fallback_client=receiver.client()
+            )
+            is True
+        )
+        assert len(receiver.batches) == 1
+        assert _outbox() == []
+        assert _state() == {"last_upload_at": NOW.isoformat()}
+
+    def test_cert_rejected_by_both_records_reason(self, monkeypatch):
+        monkeypatch.setenv("FISHEYE_UI_TELEMETRY_URL", URL)
+        self._queue()
+
+        telemetry_upload.upload_if_due(
+            _cert_rejecting_client(), NOW, fallback_client=_cert_rejecting_client()
+        )
+
+        assert len(_outbox()) == 1
+        assert "certificate verify failed" in _state()["last_error"]
+
+    def test_non_cert_failure_does_not_use_fallback(self, receiver):
+        """The fallback is only for certificate problems - an offline
+        machine shouldn't send the same batch twice."""
+        self._queue()
+
+        def unreachable(request):
+            raise httpx.ConnectError("offline")
+
+        client = httpx.Client(transport=httpx.MockTransport(unreachable))
+        telemetry_upload.upload_if_due(client, NOW, fallback_client=receiver.client())
+
+        assert receiver.batches == []
+        assert len(_outbox()) == 1
 
     def test_backoff_doubles_on_repeated_failures(self, monkeypatch):
         monkeypatch.setenv("FISHEYE_UI_TELEMETRY_URL", URL)
