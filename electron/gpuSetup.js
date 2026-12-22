@@ -12,7 +12,7 @@ const { GITHUB_REPO } = require('./updateCheck')
 // packaging/pyinstaller/split_gpu_runtime.py, which produces the manifest
 // and archives this module consumes. The runtime is split into multiple
 // zip parts because GitHub itself rejects release assets over 2GB - the
-// whole thing zipped as one file is already ~2.3GB.
+// whole thing zipped as one file is ~3.1GB.
 
 function backendDir() {
   return path.join(process.resourcesPath, 'backend')

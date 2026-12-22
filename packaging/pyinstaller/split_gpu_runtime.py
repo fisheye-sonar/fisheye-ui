@@ -96,7 +96,7 @@ def sha256_of(path: Path) -> str:
 
 
 # GitHub rejects release assets over 2GB outright. The whole CUDA runtime
-# compresses to ~2.3GB as a single zip, just over that - split it into
+# compresses to ~3.1GB as a single zip, well over that - split it into
 # multiple parts instead of chasing a compression scheme that might not
 # get under the limit. BIN_PACK_TARGET_BYTES is deliberately well below
 # GITHUB_ASSET_LIMIT_BYTES and based on *uncompressed* size, so every part

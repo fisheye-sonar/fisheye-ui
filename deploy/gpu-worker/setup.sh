@@ -60,7 +60,7 @@ poetry run python -c "import torch; print('CUDA available:', torch.cuda.is_avail
 echo
 echo "If that printed False, the default PyPI torch wheel didn't pick up"
 echo "the GPU - reinstall with an explicit CUDA index, e.g.:"
-echo "  poetry run pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu121"
+echo "  poetry run pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128"
 echo
 
 sudo cp deploy/gpu-worker/fisheye-ui.service /etc/systemd/system/fisheye-ui.service

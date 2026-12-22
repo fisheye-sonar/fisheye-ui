@@ -100,7 +100,7 @@ itself stays small; `gpuSetup.js` downloads those archives (or loads them
 from local files, for machines with no internet access) the first time the
 packaged app launches. It's multiple parts, not one, because GitHub itself
 rejects release assets over 2GB and the whole runtime zipped together is
-~2.3GB.
+~3.1GB.
 
 ```bash
 cd frontend && npm run build && cd ..
@@ -119,7 +119,7 @@ Output:
 - `release/FishEye-<version>-win-setup.exe` — the installer, under ~1GB.
 - `packaging/pyinstaller/dist/FishEye-<version>-gpu-runtime-win.part1-of-N.zip`
   (however many parts `split_gpu_runtime.py` printed) — the CUDA runtime,
-  ~2.3GB combined, produced by the split step above.
+  ~3.1GB combined, produced by the split step above.
 
 **All of these files need to be uploaded as assets on the GitHub release**
 (the installer downloads each part by exact filename match against the

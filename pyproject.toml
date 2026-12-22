@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "fisheye-ui"
-version = "1.0.2-beta.1"
+version = "1.0.2-beta.2"
 description = "UI for FishEye"
 authors = ["Madison Van Horn <67763032+madivanhorn@users.noreply.github.com>"]
 license = "MIT"
@@ -11,6 +11,11 @@ fisheye = {git = "https://github.com/fisheye-sonar/fisheye.git"}
 fastapi = {extras = ["standard"], version = "^0.138.0"}
 pydantic = "^2.13.4"
 setuptools = "<72"
+# torch is pinned to 2.7.1 on purpose. Windows needs the cu128 build for
+# RTX 50-series cards (sm_120), which the cu124 wheels have no kernels for.
+# Do not go past 2.7.1 on cu128 without checking older cards: from 2.8 the
+# cu128 builds drop GTX 10-series and older (Pascal, Maxwell).
+# torchvision is resolved from PyPI and must match this torch version.
 torch = [
     { version = "2.7.1", source = "pytorch-cu128", markers = "sys_platform == 'win32'" },
     { version = "2.7.1", markers = "sys_platform != 'win32'" },
