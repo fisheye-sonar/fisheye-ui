@@ -90,6 +90,12 @@ certificate). If that doesn't work, open the terminal and run: `xattr -cr /path/
 
 ## Building the final app (Windows)
 
+**Use Python 3.10 for Windows packaging.** The installer built with
+Python 3.10.11 passed both Kenai recording tests. With Python 3.12,
+PyInstaller omitted a compiled helper module required by `tomli`.
+The packaged backend failed to import `fisheye.runner`, leaving jobs
+pending without displaying an error.
+
 The Windows PyInstaller build includes CUDA-enabled torch (GPU support),
 which alone is ~4.4GB — well over the ~2GB payload limit of the NSIS
 compiler electron-builder bundles (`makensis`; it fails with `Internal
@@ -100,7 +106,7 @@ itself stays small; `gpuSetup.js` downloads those archives (or loads them
 from local files, for machines with no internet access) the first time the
 packaged app launches. It's multiple parts, not one, because GitHub itself
 rejects release assets over 2GB and the whole runtime zipped together is
-~2.3GB.
+~3.1GB.
 
 ```bash
 cd frontend && npm run build && cd ..
@@ -119,7 +125,7 @@ Output:
 - `release/FishEye-<version>-win-setup.exe` — the installer, under ~1GB.
 - `packaging/pyinstaller/dist/FishEye-<version>-gpu-runtime-win.part1-of-N.zip`
   (however many parts `split_gpu_runtime.py` printed) — the CUDA runtime,
-  ~2.3GB combined, produced by the split step above.
+  ~3.1GB combined, produced by the split step above.
 
 **All of these files need to be uploaded as assets on the GitHub release**
 (the installer downloads each part by exact filename match against the
