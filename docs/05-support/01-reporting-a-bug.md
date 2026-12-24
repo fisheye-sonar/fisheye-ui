@@ -18,3 +18,10 @@ Please include:
 - A screenshot, if possible
 
 Please don't upload sonar data publicly unless you're comfortable sharing it.
+
+If the desktop dialog offers **Show the log file**, use it to find
+`backend.log` for a startup failure or `last-crash.log` for a crash during use.
+
+Both files and the **Show log** panel can contain folder names, sonar
+filenames and your computer's username. Bug reports are public, so remove
+anything you would rather not share before attaching a log.

@@ -45,6 +45,9 @@ download won't work. Instead:
 
 3. In FishEye, open Advanced options and enter the file's location in the
    **custom model weights path (optional)** field instead of using the model dropdown.
+   Enter the full path, including the file name. FishEye checks that the file
+   is there when you start the job, and tells you straight away if it can't
+   find it.
 
 ## Using your own model file
 

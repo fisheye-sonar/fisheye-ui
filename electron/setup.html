@@ -15,7 +15,9 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        height: 100vh;
+        /* min-height, not height: a long failure message scrolls instead
+           of being cut off at the top and bottom of the window. */
+        min-height: 100vh;
       }
       .card {
         width: 400px;
@@ -61,10 +63,12 @@
       button.secondary:hover {
         background: #f9fafb;
       }
-      button.retry {
-        background: white;
-        color: #374151;
-        border: 1px solid #d1d5db;
+      /* After a failure: side by side, to leave the height for the message. */
+      #retry-buttons {
+        flex-direction: row;
+      }
+      #retry-buttons button {
+        flex: 1;
       }
       #status-label {
         display: flex;
@@ -109,7 +113,14 @@
         background: #fef2f2;
         border-radius: 8px;
         padding: 10px 12px;
-        margin: 0 0 16px;
+        margin: 0 0 8px;
+        display: none;
+      }
+      #error-detail {
+        font-size: 11px;
+        color: #9ca3af;
+        margin: 0 0 4px;
+        overflow-wrap: anywhere;
         display: none;
       }
       .screen {
@@ -136,15 +147,19 @@
 
       <div id="screen-progress" class="screen">
         <p id="error-text"></p>
-        <div id="status-label">
-          <span id="status-phase">Starting…</span>
-          <span id="status-detail"></span>
+        <p id="error-detail"></p>
+        <div id="progress-status">
+          <div id="status-label">
+            <span id="status-phase">Starting…</span>
+            <span id="status-detail"></span>
+          </div>
+          <div class="bar-track">
+            <div id="bar-fill" class="bar-fill"></div>
+          </div>
         </div>
-        <div class="bar-track">
-          <div id="bar-fill" class="bar-fill"></div>
-        </div>
-        <div class="buttons" id="retry-buttons" style="margin-top: 16px; display: none">
-          <button id="retry-btn" class="retry">Try again</button>
+        <div class="buttons" id="retry-buttons" style="margin-top: 12px; display: none">
+          <button id="retry-btn" class="primary">Try again</button>
+          <button id="release-page-btn" class="secondary" style="display: none">Open the release page</button>
         </div>
       </div>
     </div>

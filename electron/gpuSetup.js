@@ -5,6 +5,7 @@ const path = require('path')
 const crypto = require('crypto')
 const extract = require('extract-zip')
 const { GITHUB_REPO } = require('./updateCheck')
+const { GpuSetupError, describeGpuSetupError } = require('./gpuSetupErrors')
 
 // Windows only: the CUDA/cuDNN libraries are kept out of the NSIS installer
 // (electron-builder's bundled makensis can't compress a payload over ~2GB)
@@ -31,7 +32,48 @@ function manifestPath() {
 }
 
 function loadManifest() {
-  return JSON.parse(fs.readFileSync(manifestPath(), 'utf8'))
+  try {
+    return JSON.parse(fs.readFileSync(manifestPath(), 'utf8'))
+  } catch (err) {
+    throw new GpuSetupError(`Could not read the GPU runtime manifest: ${err.message}`, {
+      code: 'MANIFEST_UNREADABLE',
+    })
+  }
+}
+
+// Where a user can get the runtime files by hand, for the "I already have
+// the files…" route.
+function releasePageUrl() {
+  return `https://github.com/${GITHUB_REPO}/releases/tag/v${app.getVersion()}`
+}
+
+// The list of every release, for when this version's own page may be what
+// is missing (its files answered 404).
+function releasesIndexUrl() {
+  return `https://github.com/${GITHUB_REPO}/releases`
+}
+
+// The message to show in the setup window for a failure in runDownloadSetup
+// ('download') or runFileSetup ('files'). See gpuSetupErrors.js.
+// sourcePaths: the files the user selected, for the 'files' route.
+function describeSetupError(err, mode, sourcePaths = []) {
+  let totalParts
+  try {
+    totalParts = loadManifest().parts.length
+  } catch {
+    totalParts = undefined
+  }
+  return describeGpuSetupError(err, {
+    mode,
+    version: app.getVersion(),
+    totalParts,
+    releaseUrl: releasePageUrl(),
+    releasesUrl: releasesIndexUrl(),
+    // So a permission error can be put down to the right place.
+    sourcePaths,
+    installDir: backendDir(),
+    tempDir: app.getPath('temp'),
+  })
 }
 
 function isGpuRuntimeInstalled() {
@@ -56,7 +98,13 @@ function downloadToFile(url, destPath, onProgress) {
             return
           }
           if (res.statusCode !== 200) {
-            reject(new Error(`Download failed: HTTP ${res.statusCode}`))
+            res.resume()
+            reject(
+              new GpuSetupError(`Download failed: HTTP ${res.statusCode}`, {
+                code: 'HTTP_STATUS',
+                httpStatus: res.statusCode,
+              })
+            )
             return
           }
           const total = Number(res.headers['content-length']) || 0
@@ -68,7 +116,7 @@ function downloadToFile(url, destPath, onProgress) {
           })
           res.pipe(file)
           file.on('finish', () => file.close(resolve))
-          file.on('error', reject)
+          file.on('error', err => reject(Object.assign(err, { operation: 'write-download' })))
           res.on('error', reject)
         })
         .on('error', reject)
@@ -80,9 +128,10 @@ function downloadToFile(url, destPath, onProgress) {
 function verifySha256(filePath, expectedHex, onProgress) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256')
+    // If stat fails, there must be no open stream left to emit an error.
+    const total = fs.statSync(filePath).size
     const stream = fs.createReadStream(filePath)
     let hashed = 0
-    const total = fs.statSync(filePath).size
     stream.on('data', chunk => {
       hash.update(chunk)
       hashed += chunk.length
@@ -97,8 +146,19 @@ function verifySha256(filePath, expectedHex, onProgress) {
 // write the marker file - that only happens once every part has succeeded,
 // see runDownloadSetup/runFileSetup below.
 async function installPart(zipPath, part, onProgress) {
-  const ok = await verifySha256(zipPath, part.sha256, onProgress)
-  if (!ok) throw new Error(`${part.filename} failed checksum verification`)
+  let ok
+  try {
+    ok = await verifySha256(zipPath, part.sha256, onProgress)
+  } catch (err) {
+    // Checking the archive only ever reads it.
+    throw Object.assign(err, { operation: 'read-archive', archive: zipPath })
+  }
+  if (!ok) {
+    throw new GpuSetupError(`${part.filename} failed checksum verification`, {
+      code: 'CHECKSUM_MISMATCH',
+      filename: part.filename,
+    })
+  }
 
   onProgress({ phase: 'extracting' })
   await extract(zipPath, { dir: torchLibDir() })
@@ -141,9 +201,10 @@ async function runFileSetup(filePaths, onProgress) {
   const byFilename = new Map(filePaths.map(p => [path.basename(p), p]))
   const missing = parts.filter(part => !byFilename.has(part.filename))
   if (missing.length > 0) {
-    throw new Error(
+    throw new GpuSetupError(
       `Missing file(s): ${missing.map(p => p.filename).join(', ')}. ` +
-        `Select all ${parts.length} gpu-runtime part files together.`
+        `Select all ${parts.length} gpu-runtime part files together.`,
+      { code: 'MISSING_PARTS', missing: missing.map(p => p.filename) }
     )
   }
 
@@ -157,4 +218,4 @@ async function runFileSetup(filePaths, onProgress) {
   markInstalled()
 }
 
-module.exports = { isGpuRuntimeInstalled, runDownloadSetup, runFileSetup }
+module.exports = { isGpuRuntimeInstalled, runDownloadSetup, runFileSetup, describeSetupError }

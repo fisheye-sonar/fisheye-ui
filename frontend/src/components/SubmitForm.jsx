@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import UpdateBanner from './UpdateBanner'
+import {
+  RequestError,
+  describeCaughtError,
+  describeHttpFailure,
+  describeNetworkFailure,
+  describeResponseFailure,
+} from './errorUtils'
+import { describeDeviceReplaced, detectPlatform, resolvePlatform } from './platformDetection'
 import { BATCH_SIZE_OPTIONS, MAX_WORKERS_OPTIONS, PLATFORM_PRESETS, WORKERS_OPTIONS, presetKeyFor } from './platformPresets'
 
 // Electron always exposes a working native picker (dialog.showOpenDialog is
@@ -52,6 +60,21 @@ export default function SubmitForm({ onJobCreated }) {
   // user picks something else.
   const [recommendedDevice, setRecommendedDevice] = useState(null)
   const [temporaryGpuHosting, setTemporaryGpuHosting] = useState(false)
+  // Why the /platform request failed, once its retries are used up. While
+  // this is set the device list is unverified: nothing has confirmed which
+  // devices this machine supports.
+  const [platformError, setPlatformError] = useState(null)
+  // Bumped by the "Try again" button to rerun the detection below.
+  const [platformAttempt, setPlatformAttempt] = useState(0)
+  // What the user has set by hand, so that detection - which can finish
+  // after they have started on the form - does not undo it: the device
+  // they picked (null until they pick one), and each advanced setting they
+  // changed, as { field: value }. See resolvePlatform.
+  const chosenDevice = useRef(null)
+  const fieldEdits = useRef({})
+  // Shown under the device list when detection had to replace a device the
+  // user picked with one this computer has.
+  const [deviceNotice, setDeviceNotice] = useState(null)
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const fileInputRef = useRef(null)
@@ -62,29 +85,43 @@ export default function SubmitForm({ onJobCreated }) {
   }
 
   function setPlatformField(field, value) {
+    fieldEdits.current = { ...fieldEdits.current, [field]: value }
     setPlatformConfig(prev => ({ ...prev, [field]: value }))
   }
 
   // Pre-select the best available device for this machine; the dropdown
   // stays editable in case the user wants to override it.
   useEffect(() => {
-    let cancelled = false
-    fetch('/platform')
-      .then(res => (res.ok ? res.json() : null))
-      .then(data => {
-        if (cancelled || !data) return
-        if (typeof data.os === 'string') setDetectedOs(data.os)
-        if (data.device) {
-          handleDeviceChange(data.device, data.os)
-          setRecommendedDevice(data.device)
-        }
-        if (typeof data.native_file_picker === 'boolean') setNativeFilePicker(hasElectronPicker || data.native_file_picker)
-        if (Array.isArray(data.available_devices)) setAvailableDevices(data.available_devices)
-        if (typeof data.temporary_gpu_hosting === 'boolean') setTemporaryGpuHosting(data.temporary_gpu_hosting)
+    const stop = new AbortController()
+
+    detectPlatform({ signal: stop.signal }).then(({ data, error, cancelled }) => {
+      if (cancelled) return
+      // On failure (`data` is undefined) the form's built-in defaults
+      // (Apple Silicon, every device offered) have not been checked against
+      // this machine: say so, and fall back to the one device that works
+      // everywhere. Either way, what the user has set by hand is kept.
+      const resolved = resolvePlatform({
+        detected: data ?? null,
+        chosenDevice: chosenDevice.current,
+        fieldEdits: fieldEdits.current,
       })
-      .catch(() => {})
-    return () => { cancelled = true }
-  }, [])
+      setDevice(resolved.device)
+      setPlatformConfig(resolved.settings)
+      setRecommendedDevice(resolved.recommendedDevice)
+      setAvailableDevices(resolved.availableDevices ?? ['mps', 'cuda', 'cpu'])
+      if (resolved.os) setDetectedOs(resolved.os)
+      if (resolved.deviceReplaced) {
+        // The replacement is FishEye's choice, not the user's.
+        chosenDevice.current = null
+        setDeviceNotice(describeDeviceReplaced(resolved.deviceReplaced))
+      }
+      setPlatformError(error ?? null)
+      if (typeof data?.native_file_picker === 'boolean') setNativeFilePicker(hasElectronPicker || data.native_file_picker)
+      if (typeof data?.temporary_gpu_hosting === 'boolean') setTemporaryGpuHosting(data.temporary_gpu_hosting)
+    })
+
+    return () => stop.abort()
+  }, [platformAttempt])
 
   const [upstreamDirection, setUpstreamDirection] = useState('left')
   const [distanceOffset, setDistanceOffset] = useState(0)
@@ -105,6 +142,9 @@ export default function SubmitForm({ onJobCreated }) {
           ? await window.fisheyeElectron.pickDirectory()
           : await window.fisheyeElectron.pickFile()
         if (path) {
+          // As for the HTTP picker below: a choice was made, so an error
+          // left over from an earlier attempt no longer applies.
+          setError(null)
           setInputPath(path)
           setInputLabel(path)
         }
@@ -112,12 +152,20 @@ export default function SubmitForm({ onJobCreated }) {
       }
       const endpoint = type === 'directory' ? '/files/directory-selection' : '/files/file-selection'
       const res = await fetch(endpoint, { method: 'POST' })
-      if (!res.ok) return
+      // 204: the user closed the picker without choosing anything.
+      if (res.status === 204) return
+      if (!res.ok) {
+        setError(await describeResponseFailure('Could not open the file picker', res))
+        return
+      }
       const { path } = await res.json()
       if (path) {
+        setError(null)
         setInputPath(path)
         setInputLabel(path)
       }
+    } catch (err) {
+      setError(describeCaughtError('Could not open the file picker', err))
     } finally {
       setPicking(null)
     }
@@ -140,23 +188,26 @@ export default function SubmitForm({ onJobCreated }) {
           if (e.lengthComputable) setUploadProgress(Math.round((e.loaded / e.total) * 100))
         }
         xhr.onload = () => {
-          let data = {}
-          try { data = JSON.parse(xhr.responseText) } catch { /* non-JSON error body */ }
           if (xhr.status >= 200 && xhr.status < 300) {
-            resolve(data.path)
+            let data = {}
+            try { data = JSON.parse(xhr.responseText) } catch { /* handled below: no path */ }
+            if (data.path) resolve(data.path)
+            else reject(new Error('The upload finished, but the server did not report where it saved the file. Try uploading it again.'))
           } else {
-            reject(new Error(data.detail ?? 'Upload failed'))
+            reject(new Error(describeHttpFailure(`Could not upload ${file.name}`, xhr.status, xhr.statusText, xhr.responseText)))
           }
         }
-        xhr.onerror = () => reject(new Error('Upload failed'))
+        // No response at all: the connection dropped, or the server went
+        // away, partway through.
+        xhr.onerror = () => reject(new Error(
+          `The upload of ${file.name} was interrupted before it finished: the connection to the FishEye server was lost. Check your connection and try again.`
+        ))
         xhr.send(file)
       })
-      if (path) {
-        setInputPath(path)
-        setInputLabel(file.name)
-      }
+      setInputPath(path)
+      setInputLabel(file.name)
     } catch (err) {
-      setError(err.message ?? 'Upload failed')
+      setError(err.message || describeNetworkFailure(`Could not upload ${file.name}`))
     } finally {
       setUploading(false)
     }
@@ -173,6 +224,9 @@ export default function SubmitForm({ onJobCreated }) {
     setSubmitting(true)
 
     const preset = PLATFORM_PRESETS[presetKeyFor(device, detectedOs)]
+    // Trimmed once: both the weights sent and where they are said to come
+    // from depend on whether anything is left.
+    const customWeights = customWeightsPath.trim()
     const platform = {
       ...preset,
       dataset: platformConfig,
@@ -186,7 +240,7 @@ export default function SubmitForm({ onJobCreated }) {
         use_multithreading: platformConfig.use_multithreading,
         max_workers: platformConfig.max_workers,
       },
-      model: { ...preset.model, weights: customWeightsPath.trim() || modelWeights },
+      model: { ...preset.model, weights: customWeights || modelWeights },
     }
 
     const body = {
@@ -195,6 +249,9 @@ export default function SubmitForm({ onJobCreated }) {
       distance_offset: distanceOffset,
       export_options: exportOptions,
       platform,
+      // A catalog model is downloaded if it is not on disk yet; a custom
+      // path has to exist already, and the backend checks that it does.
+      weights_source: customWeights ? 'custom' : 'catalog',
       ...(outputDir && { output_dir: outputDir }),
       confirm_rerun: confirmRerun,
     }
@@ -210,14 +267,16 @@ export default function SubmitForm({ onJobCreated }) {
         return
       }
       if (!res.ok) {
-        const data = await res.json()
-        throw new Error(typeof data.detail === 'string' ? data.detail : 'Failed to start job')
+        throw new RequestError(await describeResponseFailure('Could not start the job', res))
       }
       const { id } = await res.json()
       setRerunConfirm(null)
       onJobCreated(id)
     } catch (err) {
-      setError(err.message)
+      // The confirmation dialog covers the form, so close it or the reason
+      // would be hidden behind it.
+      setRerunConfirm(null)
+      setError(describeCaughtError('Could not start the job', err))
     } finally {
       setSubmitting(false)
     }
@@ -440,7 +499,14 @@ export default function SubmitForm({ onJobCreated }) {
               </div>
               <select
                 value={device}
-                onChange={e => handleDeviceChange(e.target.value, detectedOs)}
+                onChange={e => {
+                  // Choosing a device starts again from that device's
+                  // defaults, so earlier changes to the settings go too.
+                  chosenDevice.current = e.target.value
+                  fieldEdits.current = {}
+                  setDeviceNotice(null)
+                  handleDeviceChange(e.target.value, detectedOs)
+                }}
                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
                 <option value="mps" disabled={!availableDevices.includes('mps')}>
@@ -453,6 +519,27 @@ export default function SubmitForm({ onJobCreated }) {
                   CPU{recommendedDevice === 'cpu' && ' — Recommended'}
                 </option>
               </select>
+              {deviceNotice && (
+                <p className="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  {deviceNotice}
+                </p>
+              )}
+              {platformError && (
+                <div className="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-1.5">
+                  <p>
+                    FishEye could not check which devices this computer supports ({platformError}), so
+                    this list has not been checked. CPU works on every computer. If you choose a device
+                    this computer does not have, the job will fail.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPlatformAttempt(n => n + 1)}
+                    className="underline hover:text-amber-950"
+                  >
+                    Try again
+                  </button>
+                </div>
+              )}
             </div>
 
             <div>

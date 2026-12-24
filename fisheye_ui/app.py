@@ -4,6 +4,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import structlog
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
@@ -18,13 +19,21 @@ from fisheye_ui.routes.platform import router as platform_router
 from fisheye_ui.routes.settings import router as settings_router
 from fisheye_ui.telemetry_upload import start_uploader
 
+logger = structlog.get_logger()
+
 STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _preimport() -> None:
     """Pre-import fisheye/torch in a background thread so the first job starts fast."""
-    from fisheye.common.logging import progress_queue  # noqa
-    from fisheye.runner import run_job  # noqa
+    try:
+        from fisheye.common.logging import progress_queue  # noqa
+        from fisheye.runner import run_job  # noqa
+    except Exception:
+        # Not fatal here: the app still opens, and job_manager._run reports
+        # the same failure on the job itself. Logged so the cause is in the
+        # backend's output from startup, not only after the first job.
+        logger.exception("engine_preimport_failed")
 
 
 @asynccontextmanager

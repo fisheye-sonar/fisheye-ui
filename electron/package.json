@@ -5,6 +5,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test",
+    "test:desktop": "node testing/desktop/run.js",
     "prebuild:mac": "node scripts/write-telemetry-config.js",
     "prebuild:win": "node scripts/write-telemetry-config.js",
     "build:mac": "electron-builder --mac",
@@ -12,7 +14,8 @@
   },
   "devDependencies": {
     "electron": "^43.1.0",
-    "electron-builder": "^26.15.3"
+    "electron-builder": "^26.15.3",
+    "playwright-core": "^1.66.1"
   },
   "dependencies": {
     "extract-zip": "^2.0.1",
@@ -34,6 +37,10 @@
       "preload.js",
       "updateCheck.js",
       "gpuSetup.js",
+      "gpuSetupErrors.js",
+      "backendLog.js",
+      "backendErrors.js",
+      "backendHealth.js",
       "setup.html",
       "setup.js",
       "resources/gpu-runtime.manifest.json",

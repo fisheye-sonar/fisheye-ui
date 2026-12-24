@@ -32,6 +32,62 @@ npm install        # first time only
 npm start
 ```
 
+## Tests
+
+The parts of the shell that don't need Electron itself (for example the
+GPU setup error messages in `gpuSetupErrors.js`, and the backend log and
+start-up failure messages in `backendLog.js` and `backendErrors.js`) have
+tests that run with Node's built-in test runner, no install needed:
+
+```bash
+cd electron
+npm test
+```
+
+`main.js` is tested too, in `main.test.js`: each test runs the real file in
+a process of its own, with Electron replaced by a stand-in and the backend
+by a fake (both in `testing/`). It covers how the backend is started, and
+what the user is told when it will not start or stops while in use.
+
+A new module that `main.js` requires must also be added to `build.files` in
+`package.json`, or the packaged app fails to start.
+
+The desktop app as a whole (this shell, the PyInstaller backend and the built
+page running together) has a test of its own in `testing/desktop/`. It runs
+on Windows, needs the backend built and two sample clips, and is started by
+hand:
+
+```bash
+cd electron
+npm run test:desktop
+```
+
+See `testing/desktop/README.md`. Run it before a release, and after any
+change to how the backend is packaged or started: `npm test` cannot see
+problems that only appear in the packaged backend.
+
+## Backend log
+
+Everything the backend prints is saved to `logs/backend.log` in the app's
+data folder (`~/Library/Application Support/FishEye` on macOS,
+`%APPDATA%\FishEye` on Windows). Each start begins a new file and keeps the
+previous four as `backend.1.log` (newest) to `backend.4.log`. If the backend
+fails to start, or stops while the app is in use, the dialog quotes the last
+lines of this log and offers to show the file.
+
+For a crash during use, the dialog points to a copy at `logs/last-crash.log`.
+Restarting leaves that copy in place until the next crash. If the copy
+cannot be saved, the dialog still shows the last lines.
+
+The crash dialog also offers **Restart FishEye**,
+which starts a new backend and reloads the window on the page it was showing
+(so a job being viewed comes back, marked as interrupted). This is the only
+way the app reopens a job. Every other start loads the form, nothing records
+which job was open, and no screen lists earlier jobs, so after **Quit**, a
+normal quit or a computer restart an interrupted job's page cannot be
+reached. Its saved record is still read by the backend, which is what the
+hosted version shows when the job's link is opened again.
+
 ## Usage reporting URL
 
 Official release builds need the telemetry receiver's Lambda function URL

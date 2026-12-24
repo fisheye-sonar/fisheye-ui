@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fisheye.enums import ExportType, UpstreamDirectionTypes
 from pydantic import BaseModel, EmailStr, field_validator, model_validator
@@ -21,6 +21,12 @@ class JobCreateRequest(BaseModel):
         ExportType.FC,
     ]
     platform: Dict[str, Any]
+    # Where platform.model.weights came from: "catalog" for a model picked
+    # from the list (fisheye downloads it if it is not on disk yet), or
+    # "custom" for a path the user typed, which must already exist - see
+    # routes/jobs.py's create_job. Left out by older clients, whose weights
+    # are passed through unchecked as before.
+    weights_source: Optional[Literal["catalog", "custom"]] = None
     # Set once the user has confirmed they want to rerun over a location that
     # already has predictions - see routes/jobs.py's create_job.
     confirm_rerun: bool = False
@@ -57,7 +63,17 @@ class JobResponse(BaseModel):
     created_at: datetime
     output_dir: Optional[str] = None
     error: Optional[str] = None
+    # The category of a failure, e.g. "ExportFailed". See job_manager.Job.
+    error_type: Optional[str] = None
     results: Optional[List] = None
+    # Output files that could not be written, and how many of each export
+    # type were. See job_manager.Job.
+    export_failures: List[Dict[str, Any]] = []
+    exports_saved: Dict[str, int] = {}
+    # What has happened to the job's files so far: counts, skipped files and
+    # each failure with its reason. None for a job recorded before these
+    # were kept. See job_manager._ProgressQueue.summary.
+    summary: Optional[Dict[str, Any]] = None
     config: Dict[str, Any]
 
 
@@ -73,12 +89,21 @@ class OutputFile(BaseModel):
 
     filename: str
     size_bytes: int
+    # What kind of output it is: one of fisheye's export types
+    # ("summary_csv", "fc", ...) or "settings" for the job's settings file.
+    type: Optional[str] = None
 
 
 class OutputListResponse(BaseModel):
-    """Output list response schema."""
+    """Output list response schema. See job_outputs.JobOutputs."""
 
     files: List[OutputFile]
+    # Files the job wrote that have since been replaced or changed, and so
+    # are not offered.
+    changed: List[str] = []
+    # The job predates the record of which files it wrote, so only files
+    # with its ID in their name are offered.
+    legacy: bool = False
 
 
 class FileCount(BaseModel):

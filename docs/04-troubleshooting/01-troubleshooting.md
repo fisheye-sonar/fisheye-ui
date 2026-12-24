@@ -8,11 +8,24 @@ MacOS blocks the app because it isn't notarized yet, not because anything is
 actually wrong with it. Follow the steps there (running
 `/usr/bin/xattr -cr "/Applications/FishEye.app"` in Terminal) to fix it.
 
-If FishEye opens briefly and then shows an error saying it failed to start, the
-app's background service didn't start correctly. Try restarting your computer
-and opening FishEye again. If it keeps happening,
-[report a bug](../05-support/01-reporting-a-bug.md) and include the exact error
-message from the dialog.
+## FishEye failed to start
+
+If FishEye shows a "FishEye failed to start" dialog (on macOS or Windows), its
+processing engine didn't start correctly. The dialog says what went wrong and
+what to try, and quotes the last lines the engine printed. Follow its advice
+first; if it has none, try opening FishEye again, then restarting your computer.
+
+If it keeps happening, [report a bug](../05-support/01-reporting-a-bug.md) and
+include the message from the dialog.
+
+If the dialog has a **Show the log file** button, click it and attach that file
+(`backend.log`) to your report as well. The button is missing when FishEye
+could not save a log; the message in the dialog is then all there is, so copy
+it in full or take a screenshot.
+
+The log can contain the names of your folders and sonar files, and your
+computer's user name as part of those paths. Bug reports on GitHub are public,
+so read through the log first and remove anything you would rather not share.
 
 ## Windows says the installer isn't trusted
 
@@ -60,8 +73,16 @@ A few things affect processing speed:
 
 FishEye only processes ARIS (`.aris`) and DIDSON (`.ddf`) sonar files. Any other
 file type can't be selected in the file picker. If you're selecting a folder,
-make sure it actually contains `.aris` or `.ddf` files. Folders with none of
-these will simply produce no results rather than an error.
+make sure it contains `.aris` or `.ddf` files with lowercase extensions.
+FishEye reports when it finds no supported recordings.
+
+## Two recordings would share a result name
+
+FishEye uses each recording's filename to count fish, even in different
+subfolders. Per-recording exports also drop the extension, so `clip.aris`
+and `clip.ddf` can both produce `FCe_clip_ID_.txt`. Rename one recording
+or run separate jobs with different results folders. For mixed extensions,
+selecting only the summary CSV also avoids the export conflict.
 
 ## Processing failed
 
@@ -72,10 +93,28 @@ what happened. Common causes include:
 - **No files to process** — the input file or folder didn't contain any new
   `.aris`/`.ddf` files to run (for example, if everything in it already has
   results — see "FishEye found existing results" below).
-- **Lost connection** — if FishEye loses its connection to its background
-  service mid-job, you'll see a "Lost connection to server" message. Try
-  restarting FishEye and running the job again.
-- **The app or your computer was restarted** while a job was running.
+- **FishEye stopped working** — if the processing engine stops mid-job,
+  the page may show **Connection lost** and “Live updates stopped.”
+  In the crash dialog, **Show the log file** opens the folder containing
+  `last-crash.log` if FishEye could save it. Restarting preserves this file
+  until the next crash. Choose **Restart FishEye**. FishEye reopens the page
+  it was showing. If that was the job's page, it shows the job as
+  interrupted, with its last saved progress and the output files it had
+  written, which you can download from there. If you had gone back to the
+  new job form, the form reopens and the job's page cannot be reached.
+  FishEye periodically saves a job's progress, so the results folder may
+  contain more recent files than the page lists. Check it, then run the job
+  again. The summary CSV may be missing because FishEye writes it at the
+  end. If you choose **Quit** instead, that page cannot be reopened later.
+  The output files stay in the results folder.
+- **Connection lost** without a crash dialog — the job may still be running.
+  Choose **Reload job** to check its status before starting another run.
+- **FishEye was closed, or your computer restarted,** while a job was
+  running. The job stops and cannot be resumed. FishEye opens on a new job
+  the next time you start it, and the stopped job's page cannot be reopened.
+  The output files written for the recordings it had finished are still in
+  the results folder. Check it before running the job again. The summary
+  CSV may be missing because FishEye writes it at the end.
 - **No internet on first use of a model.** The first time you use a
   particular model, FishEye downloads it in the background. If there's no
   internet connection, that download fails and the job can't run. See

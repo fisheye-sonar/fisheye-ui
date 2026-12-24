@@ -1,13 +1,19 @@
 import json
+import os
+import sys
+import threading
 import time
 import zipfile
+from datetime import datetime
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from fisheye_ui.enums import JobStatus
-from fisheye_ui.job_manager import job_manager
+from fisheye_ui.job_manager import _ProgressQueue, job_manager
+from fisheye_ui.job_outputs import record_written_file
 
 
 def _wait_for_terminal_status(client, job_id, timeout=5):
@@ -30,6 +36,67 @@ def _job_body(input_path, **overrides):
 
 
 class TestCreateJob:
+    @pytest.fixture(autouse=True)
+    def finish_workers(self, isolated_dirs, clean_job_registry):
+        # A 201 arrives before the worker saves its final record. Don't
+        # restore the real job directory or engine while it's still running.
+        yield
+        workers = {job._thread_id for job in job_manager._jobs.values()}
+        for thread in threading.enumerate():
+            if thread.ident in workers:
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+
+    def test_quota_is_rechecked_after_the_folder_scan(
+        self, client, tmp_path, monkeypatch
+    ):
+        from fisheye_ui import usage
+        from fisheye_ui.routes import jobs
+
+        monkeypatch.setattr(usage, "MAX_JOBS_PER_USER", 1)
+
+        def scan(*args, **kwargs):
+            usage.record_job("alice")  # Another request took the final slot.
+            return False
+
+        monkeypatch.setattr(jobs, "has_existing_predictions", scan)
+        res = client.post(
+            "/jobs", json=_job_body(tmp_path), headers={"X-Fisheye-User": "alice"}
+        )
+        assert res.status_code == 403
+        assert usage.jobs_used("alice") == 1
+
+    @pytest.mark.parametrize("options", [["summary_csv"], ["fc"], ["none"]])
+    def test_duplicate_names_are_rejected_even_on_rerun(
+        self, client, tmp_path, options
+    ):
+        for folder in ("north", "south"):
+            _write(tmp_path / folder / "clip.aris")
+        _write(tmp_path / "FCe_clip_ID_.txt")
+        body = _job_body(tmp_path, export_options=options, confirm_rerun=True)
+        res = client.post("/jobs", json=body)
+        assert res.status_code == 400
+        for folder in ("north", "south"):
+            assert str(Path(folder) / "clip.aris") in res.json()["detail"]
+
+    def test_shared_stems_only_conflict_for_per_clip_exports(
+        self, client, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(job_manager, "create_job", lambda config: "test-job")
+        _write(tmp_path / "clip.aris")
+        _write(tmp_path / "clip.ddf")
+        _write(tmp_path / ".ignored" / "clip.aris")
+        res = client.post("/jobs", json=_job_body(tmp_path))
+        assert res.status_code == 400
+        assert "Rename" in res.json()["detail"]
+        body = _job_body(tmp_path, export_options=["summary_csv"])
+        assert client.post("/jobs", json=body).status_code == 201
+
+    def test_detailed_csv_cannot_share_the_summary_name(self, client, tmp_path):
+        res = client.post("/jobs", json=_job_body(_write(tmp_path / "summary.aris")))
+        assert res.status_code == 400
+        assert "summary CSV" in res.json()["detail"]
+
     def test_success_defaults_output_dir_to_input_parent(
         self, client, tmp_path, monkeypatch
     ):
@@ -126,6 +193,218 @@ class TestCreateJob:
         assert config["input_path"] == str(input_file)
         assert config["platform"]["model"]["weights"] == "/w/custom.pt"
 
+    def _stub_run_job(self, monkeypatch):
+        monkeypatch.setattr(
+            "fisheye.runner.run_job",
+            lambda config, job_id, configure_logging=True: None,
+        )
+
+    def test_custom_weights_that_do_not_exist_are_rejected(
+        self, client, tmp_path, monkeypatch
+    ):
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        missing = tmp_path / "typo.pt"
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={"model": {"device": "cpu", "weights": str(missing)}},
+                weights_source="custom",
+            ),
+        )
+
+        assert res.status_code == 400
+        detail = res.json()["detail"]
+        assert f"Custom model weights file not found: {missing}." in detail
+        assert "clear the custom weights field" in detail
+        assert job_manager._jobs == {}
+
+    def test_custom_weights_in_an_unknown_users_home_are_rejected(
+        self, client, tmp_path, monkeypatch
+    ):
+        # Used to be a 500: expanding "~user" raised outside the check.
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={
+                    "model": {
+                        "device": "cpu",
+                        "weights": "~nonexistent_user_9473/w.pt",
+                    }
+                },
+                weights_source="custom",
+            ),
+        )
+
+        assert res.status_code == 400
+        # Windows expands "~name" to a guessed folder, so it reports the
+        # file as missing where macOS and Linux report the path as invalid.
+        expected = "not found" if os.name == "nt" else "not a valid path"
+        assert expected in res.json()["detail"]
+
+    def test_absolute_custom_weights_validate_without_the_engine_root(
+        self, client, tmp_path, monkeypatch
+    ):
+        self._stub_run_job(monkeypatch)
+
+        def unavailable():
+            raise AttributeError("no spec")
+
+        monkeypatch.setattr("fisheye_ui.routes.jobs.fisheye_project_root", unavailable)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        weights = tmp_path / "mine.pt"
+        weights.write_bytes(b"w")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={"model": {"device": "cpu", "weights": str(weights)}},
+                weights_source="custom",
+            ),
+        )
+
+        assert res.status_code == 201
+
+    def test_custom_weights_folder_is_rejected(self, client, tmp_path, monkeypatch):
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={"model": {"device": "cpu", "weights": str(tmp_path)}},
+                weights_source="custom",
+            ),
+        )
+
+        assert res.status_code == 400
+        assert "is a folder, not a file" in res.json()["detail"]
+
+    def test_custom_source_without_a_path_is_rejected(
+        self, client, tmp_path, monkeypatch
+    ):
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post("/jobs", json=_job_body(input_file, weights_source="custom"))
+
+        assert res.status_code == 400
+        assert "Enter the path" in res.json()["detail"]
+
+    def test_custom_weights_are_checked_before_the_rerun_prompt(
+        self, client, tmp_path, monkeypatch
+    ):
+        # Otherwise the user confirms the rerun only to be told about the
+        # weights path afterwards.
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        (tmp_path / "FCe_clip_ID_.txt").write_text("")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={"model": {"device": "cpu", "weights": "/nope/typo.pt"}},
+                weights_source="custom",
+            ),
+        )
+
+        assert res.status_code == 400
+
+    def test_custom_weights_that_exist_are_accepted(
+        self, client, tmp_path, monkeypatch
+    ):
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        weights = tmp_path / "mine.pt"
+        weights.write_bytes(b"w")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                # Quoted, as pasted from "Copy as path".
+                platform={"model": {"device": "cpu", "weights": f'"{weights}"'}},
+                weights_source="custom",
+            ),
+        )
+
+        assert res.status_code == 201
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["platform"]["model"]["weights"] == str(weights.resolve())
+        assert config["weights_source"] == "custom"
+
+    def test_catalog_model_not_yet_downloaded_is_accepted(
+        self, client, tmp_path, monkeypatch
+    ):
+        # fisheye downloads a catalog model on first use, so it is normal
+        # for the file not to be there yet.
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={
+                    "model": {"device": "cpu", "weights": "not_downloaded_yet.pt"}
+                },
+                weights_source="catalog",
+            ),
+        )
+
+        assert res.status_code == 201
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["platform"]["model"]["weights"] == "not_downloaded_yet.pt"
+        assert config["weights_source"] == "catalog"
+
+    def test_request_without_a_weights_source_is_not_checked(
+        self, client, tmp_path, monkeypatch
+    ):
+        # Older clients do not say where the weights came from.
+        self._stub_run_job(monkeypatch)
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file,
+                platform={"model": {"device": "cpu", "weights": "/nope/typo.pt"}},
+            ),
+        )
+
+        assert res.status_code == 201
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["platform"]["model"]["weights"] == "/nope/typo.pt"
+        assert "weights_source" not in config
+
+    def test_unknown_weights_source_is_a_validation_error(self, client, tmp_path):
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post(
+            "/jobs", json=_job_body(input_file, weights_source="elsewhere")
+        )
+
+        assert res.status_code == 422
+
     def test_blank_output_dir_falls_back_to_default(
         self, client, tmp_path, monkeypatch
     ):
@@ -159,6 +438,45 @@ class TestCreateJob:
         assert "not a folder" in res.json()["detail"]
 
 
+class TestEngineLoadFailure:
+    """Regression: when the worker could not import fisheye.runner the job
+    was accepted but stayed pending forever, with nothing shown in the UI."""
+
+    @pytest.fixture(autouse=True)
+    def broken_engine(self, monkeypatch):
+        # None in sys.modules makes the import raise ModuleNotFoundError.
+        import fisheye.runner  # noqa: F401
+
+        monkeypatch.setitem(sys.modules, "fisheye.runner", None)
+
+    def test_job_api_reports_failed_status_and_error(self, client, tmp_path):
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        res = client.post("/jobs", json=_job_body(input_file))
+        assert res.status_code == 201
+        job = _wait_for_terminal_status(client, res.json()["id"])
+
+        assert job["status"] == "failed"
+        assert "processing engine could not be loaded" in job["error"]
+        assert "'fisheye.runner'" in job["error"]
+
+    def test_stream_ends_with_the_error(self, client, tmp_path):
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+
+        job_id = client.post("/jobs", json=_job_body(input_file)).json()["id"]
+        _wait_for_terminal_status(client, job_id)
+
+        with client.websocket_connect(f"/jobs/{job_id}/stream") as ws:
+            while True:
+                event = json.loads(ws.receive_text())
+                if event["event"] == "done":
+                    break
+        assert event["status"] == "failed"
+        assert "processing engine could not be loaded" in event["error"]
+
+
 class TestGetJob:
     def test_not_found_returns_404(self, client):
         res = client.get("/jobs/does-not-exist")
@@ -178,6 +496,26 @@ class TestGetJob:
         assert body["status"] == "completed"
         assert body["output_dir"] == "/tmp/out"
         assert body["results"] == [{"absolute_up": "3"}]
+        assert body["export_failures"] == []
+        assert body["exports_saved"] == {}
+
+    def test_reports_outputs_that_could_not_be_saved(self, client, make_job):
+        failure = {
+            "export_type": "fc",
+            "file": "clipA.aris",
+            "error": "[Errno 13] Permission denied: '/out/FCe_clipA_ID_.txt'",
+        }
+        make_job(
+            id="job-123",
+            status=JobStatus.COMPLETED,
+            export_failures=[failure],
+            exports_saved={"detailed_csv": 2},
+        )
+
+        body = client.get("/jobs/job-123").json()
+
+        assert body["export_failures"] == [failure]
+        assert body["exports_saved"] == {"detailed_csv": 2}
 
 
 class TestCancelJob:
@@ -231,34 +569,169 @@ class TestGetActive:
             job_manager.upload_finished()
 
 
+def _write(path, content="data"):
+    """Write a file as a job would and return the record the job keeps."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, newline="")
+    return path
+
+
+def _record(path, output_type, content="data"):
+    return record_written_file(_write(path, content), output_type)
+
+
+def _listing(client, job_id):
+    res = client.get(f"/jobs/{job_id}/outputs")
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _listed(client, job_id):
+    return [f["filename"] for f in _listing(client, job_id)["files"]]
+
+
+def _zipped(client, job_id):
+    """Names in the job's ZIP, or None if it has nothing to download."""
+    res = client.get(f"/jobs/{job_id}/outputs/download-all")
+    if res.status_code == 404:
+        return None
+    assert res.status_code == 200, res.text
+    with zipfile.ZipFile(BytesIO(res.content)) as zf:
+        return sorted(zf.namelist())
+
+
+def _fetch(client, job_id, name):
+    return client.get(f"/jobs/{job_id}/outputs/{name}")
+
+
 class TestListOutputs:
     def test_job_not_found_returns_404(self, client):
         res = client.get("/jobs/does-not-exist/outputs")
         assert res.status_code == 404
 
     def test_no_output_dir_returns_empty_list(self, client, make_job):
-        make_job(id="job-123", output_dir=None)
-        res = client.get("/jobs/job-123/outputs")
-        assert res.status_code == 200
-        assert res.json() == {"files": []}
+        make_job(id="job-123", output_dir=None, output_files=[])
+        assert _listing(client, "job-123") == {
+            "files": [],
+            "changed": [],
+            "legacy": False,
+        }
 
-    def test_missing_output_dir_returns_empty_list(self, client, make_job, tmp_path):
-        make_job(id="job-123", output_dir=str(tmp_path / "does-not-exist"))
-        res = client.get("/jobs/job-123/outputs")
-        assert res.status_code == 200
-        assert res.json() == {"files": []}
+    def test_missing_output_dir_of_a_job_that_wrote_nothing(
+        self, client, make_job, tmp_path
+    ):
+        make_job(
+            id="job-123", output_dir=str(tmp_path / "does-not-exist"), output_files=[]
+        )
+        assert _listing(client, "job-123")["files"] == []
 
-    def test_lists_files_including_nested_ones(self, client, make_job, tmp_path):
-        (tmp_path / "summary.csv").write_text("a,b\n1,2\n")
-        nested = tmp_path / "clipA"
-        nested.mkdir()
-        (nested / "detail.csv").write_text("x\n1\n")
+    def test_lists_the_jobs_files_with_their_type_and_size(
+        self, client, make_job, tmp_path
+    ):
+        files = [
+            _record(tmp_path / "20260101_job-123_summary.csv", "summary_csv", "a,b\n"),
+            _record(tmp_path / "clipA" / "FCe_clipA_ID_.txt", "fc", "fc file"),
+            _record(tmp_path / "job-123_params.json", "settings", "{}"),
+        ]
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
+
+        assert _listing(client, "job-123") == {
+            "files": [
+                {
+                    "filename": "20260101_job-123_summary.csv",
+                    "size_bytes": 4,
+                    "type": "summary_csv",
+                },
+                {
+                    "filename": "clipA/FCe_clipA_ID_.txt",
+                    "size_bytes": 7,
+                    "type": "fc",
+                },
+                {
+                    "filename": "job-123_params.json",
+                    "size_bytes": 2,
+                    "type": "settings",
+                },
+            ],
+            "changed": [],
+            "legacy": False,
+        }
+
+    def test_leaves_out_a_file_that_has_been_deleted(self, client, make_job, tmp_path):
+        kept = _record(tmp_path / "kept.csv", "detailed_csv")
+        gone = _record(tmp_path / "gone.csv", "detailed_csv")
+        (tmp_path / "gone.csv").unlink()
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=[kept, gone])
+
+        listing = _listing(client, "job-123")
+
+        assert [f["filename"] for f in listing["files"]] == ["kept.csv"]
+        assert listing["changed"] == []
+
+    def test_a_results_folder_that_has_gone_is_reported(
+        self, client, make_job, tmp_path
+    ):
+        out = tmp_path / "out"
+        files = [_record(out / "FCe_clipA_ID_.txt", "fc")]
+        make_job(id="job-123", output_dir=str(out), output_files=files)
+        (out / "FCe_clipA_ID_.txt").unlink()
+        out.rmdir()
+
+        res = client.get("/jobs/job-123/outputs")
+
+        assert res.status_code == 503
+        assert "results folder could not be found" in res.json()["detail"]
+        assert str(out) in res.json()["detail"]
+
+    def test_unreadable_folder_is_reported_not_raised(
+        self, client, make_job, tmp_path, monkeypatch
+    ):
+        files = [_record(tmp_path / "FCe_clipA_ID_.txt", "fc")]
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
+        real_stat = Path.stat
+
+        def stat(self, *args, **kwargs):
+            if self.name == "FCe_clipA_ID_.txt":
+                raise OSError(5, "Input/output error", str(self))
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat)
+
+        res = client.get("/jobs/job-123/outputs")
+
+        assert res.status_code == 503
+        detail = res.json()["detail"]
+        assert "results folder could not be read" in detail
+        assert "Input/output error" in detail
+
+    def test_unreadable_folder_of_an_older_job_is_reported(
+        self, client, make_job, tmp_path, monkeypatch
+    ):
         make_job(id="job-123", output_dir=str(tmp_path))
 
+        def rglob(self, pattern):
+            raise OSError(5, "Input/output error", str(self))
+
+        monkeypatch.setattr(Path, "rglob", rglob)
+
         res = client.get("/jobs/job-123/outputs")
-        assert res.status_code == 200
-        filenames = {f["filename"] for f in res.json()["files"]}
-        assert filenames == {"summary.csv", "clipA/detail.csv"}
+
+        assert res.status_code == 503
+        assert "results folder could not be read" in res.json()["detail"]
+
+    def test_download_routes_do_not_run_on_the_event_loop(self):
+        # A drive that hangs would otherwise stall every other request,
+        # including the one for the job's counts.
+        import inspect
+
+        from fisheye_ui.routes import jobs
+
+        for route in (
+            jobs.list_outputs,
+            jobs.download_all_outputs,
+            jobs.download_output,
+        ):
+            assert not inspect.iscoroutinefunction(route)
 
 
 class TestDownloadOutput:
@@ -267,27 +740,25 @@ class TestDownloadOutput:
         assert res.status_code == 404
 
     def test_no_output_dir_returns_404(self, client, make_job):
-        make_job(id="job-123", output_dir=None)
+        make_job(id="job-123", output_dir=None, output_files=[])
         res = client.get("/jobs/job-123/outputs/foo.csv")
         assert res.status_code == 404
 
     def test_missing_file_returns_404(self, client, make_job, tmp_path):
-        make_job(id="job-123", output_dir=str(tmp_path))
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=[])
         res = client.get("/jobs/job-123/outputs/foo.csv")
         assert res.status_code == 404
 
-    def test_serves_existing_file(self, client, make_job, tmp_path):
-        (tmp_path / "foo.csv").write_text("a,b\n1,2\n", newline="")
-        make_job(id="job-123", output_dir=str(tmp_path))
+    def test_serves_a_file_the_job_wrote(self, client, make_job, tmp_path):
+        files = [_record(tmp_path / "foo.csv", "detailed_csv", "a,b\n1,2\n")]
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
         res = client.get("/jobs/job-123/outputs/foo.csv")
         assert res.status_code == 200
         assert res.text == "a,b\n1,2\n"
 
     def test_serves_nested_file(self, client, make_job, tmp_path):
-        nested = tmp_path / "clipA"
-        nested.mkdir()
-        (nested / "detail.csv").write_text("x\n1\n", newline="")
-        make_job(id="job-123", output_dir=str(tmp_path))
+        files = [_record(tmp_path / "clipA" / "detail.csv", "detailed_csv", "x\n1\n")]
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
         res = client.get("/jobs/job-123/outputs/clipA/detail.csv")
         assert res.status_code == 200
         assert res.text == "x\n1\n"
@@ -298,8 +769,8 @@ class TestDownloadOutput:
         outside = tmp_path.parent / "secret.txt"
         outside.write_text("top secret")
         output_dir = tmp_path / "out"
-        output_dir.mkdir()
-        make_job(id="job-123", output_dir=str(output_dir))
+        files = [_record(output_dir / "foo.csv", "detailed_csv")]
+        make_job(id="job-123", output_dir=str(output_dir), output_files=files)
 
         res = client.get(f"/jobs/job-123/outputs/../{outside.name}")
         assert res.status_code in (400, 404)
@@ -307,29 +778,633 @@ class TestDownloadOutput:
 
 
 class TestDownloadAllOutputs:
+    @pytest.mark.parametrize("replacement, status", [(True, 409), (False, 503)])
+    def test_change_during_zip_aborts_download(
+        self, client, make_job, tmp_path, monkeypatch, replacement, status
+    ):
+        path = tmp_path / "clip.csv"
+        files = [_record(path, "detailed_csv", "original")]
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
+        write = zipfile.ZipFile.write
+
+        def change_then_write(archive, filename, **kwargs):
+            if replacement:
+                path.write_text("another job")
+            else:
+                path.unlink()
+            write(archive, filename, **kwargs)
+
+        monkeypatch.setattr(zipfile.ZipFile, "write", change_then_write)
+        res = client.get("/jobs/job-123/outputs/download-all")
+        assert res.status_code == status
+        assert "clip.csv" in res.json()["detail"]
+
+    def test_disconnected_results_folder(self, client, make_job, tmp_path):
+        folder = tmp_path / "drive"
+        files = [_record(folder / "clip.csv", "detailed_csv")]
+        make_job(id="job-123", output_dir=str(folder), output_files=files)
+        folder.rename(tmp_path / "gone")
+        assert client.get("/jobs/job-123/outputs/download-all").status_code == 503
+
     def test_job_not_found_returns_404(self, client):
         res = client.get("/jobs/does-not-exist/outputs/download-all")
         assert res.status_code == 404
 
     def test_no_output_dir_returns_404(self, client, make_job):
-        make_job(id="job-123", output_dir=None)
+        make_job(id="job-123", output_dir=None, output_files=[])
         res = client.get("/jobs/job-123/outputs/download-all")
         assert res.status_code == 404
 
-    def test_zips_files_excluding_raw_recordings(self, client, make_job, tmp_path):
-        (tmp_path / "summary.csv").write_text("a,b\n1,2\n")
+    def test_zips_the_jobs_files_and_nothing_else(self, client, make_job, tmp_path):
+        files = [
+            _record(tmp_path / "summary.csv", "summary_csv", "a,b\n1,2\n"),
+            _record(tmp_path / "clipA" / "detail.csv", "detailed_csv", "x\n1\n"),
+        ]
         (tmp_path / "raw.aris").write_text("binary-ish")
         (tmp_path / "raw.ddf").write_text("binary-ish")
-        nested = tmp_path / "clipA"
-        nested.mkdir()
-        (nested / "detail.csv").write_text("x\n1\n")
-        make_job(id="job-123", output_dir=str(tmp_path))
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
 
         res = client.get("/jobs/job-123/outputs/download-all")
         assert res.status_code == 200
         with zipfile.ZipFile(BytesIO(res.content)) as zf:
-            names = set(zf.namelist())
-        assert names == {"summary.csv", "clipA/detail.csv"}
+            assert set(zf.namelist()) == {"summary.csv", "clipA/detail.csv"}
+            assert zf.read("clipA/detail.csv") == b"x\n1\n"
+
+    def test_a_job_with_nothing_to_download_says_so(self, client, make_job, tmp_path):
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=[])
+        res = client.get("/jobs/job-123/outputs/download-all")
+        assert res.status_code == 404
+        assert res.json()["detail"] == "This job has no output files to download."
+
+
+class TestDownloadsAreTheJobsOwnFiles:
+    """A results folder is not one job's alone: another run can save to it,
+    and people keep other files there. Each case is checked through all
+    three routes - the list, the ZIP and the single file - since a file
+    kept out of one and served by another is still offered."""
+
+    def test_two_runs_into_one_folder_each_offer_only_their_own(
+        self, client, make_job, tmp_path
+    ):
+        first = [
+            _record(tmp_path / "20260101_job-a_summary.csv", "summary_csv", "first"),
+            _record(tmp_path / "FCe_clipA_ID_.txt", "fc", "first run"),
+        ]
+        second = [
+            _record(tmp_path / "20260102_job-b_summary.csv", "summary_csv", "second"),
+            _record(tmp_path / "FCe_clipB_ID_.txt", "fc", "second run"),
+        ]
+        make_job(id="job-a", output_dir=str(tmp_path), output_files=first)
+        make_job(id="job-b", output_dir=str(tmp_path), output_files=second)
+
+        assert _listed(client, "job-a") == [
+            "20260101_job-a_summary.csv",
+            "FCe_clipA_ID_.txt",
+        ]
+        assert _zipped(client, "job-a") == _listed(client, "job-a")
+        assert _listed(client, "job-b") == [
+            "20260102_job-b_summary.csv",
+            "FCe_clipB_ID_.txt",
+        ]
+        assert _zipped(client, "job-b") == _listed(client, "job-b")
+
+        assert _fetch(client, "job-a", "FCe_clipA_ID_.txt").text == "first run"
+        assert _fetch(client, "job-a", "FCe_clipB_ID_.txt").status_code == 404
+        assert _fetch(client, "job-a", "20260102_job-b_summary.csv").status_code == 404
+        assert _fetch(client, "job-b", "20260101_job-a_summary.csv").status_code == 404
+
+    def test_a_file_overwritten_by_a_later_run_leaves_the_first_runs_downloads(
+        self, client, make_job, tmp_path
+    ):
+        """FC files are named after the clip, so a second run on a clip of
+        the same name replaces the first run's file."""
+        fc = tmp_path / "FCe_clipA_ID_.txt"
+        first = [
+            _record(tmp_path / "20260101_job-a_summary.csv", "summary_csv"),
+            _record(fc, "fc", "first run: 3 fish"),
+        ]
+        make_job(id="job-a", output_dir=str(tmp_path), output_files=first)
+        assert _listed(client, "job-a") == [
+            "20260101_job-a_summary.csv",
+            "FCe_clipA_ID_.txt",
+        ]
+
+        second = [_record(fc, "fc", "second run: 12 fish, more text")]
+        make_job(id="job-b", output_dir=str(tmp_path), output_files=second)
+
+        listing = _listing(client, "job-a")
+        assert [f["filename"] for f in listing["files"]] == [
+            "20260101_job-a_summary.csv"
+        ]
+        assert listing["changed"] == ["FCe_clipA_ID_.txt"]
+        assert _zipped(client, "job-a") == ["20260101_job-a_summary.csv"]
+        refused = _fetch(client, "job-a", "FCe_clipA_ID_.txt")
+        assert refused.status_code == 409
+        assert "replaced or changed" in refused.json()["detail"]
+        assert "second run" not in refused.text
+
+        # The second run owns the file now in the folder.
+        assert _listed(client, "job-b") == ["FCe_clipA_ID_.txt"]
+        assert _fetch(client, "job-b", "FCe_clipA_ID_.txt").text.startswith(
+            "second run"
+        )
+
+    def test_a_rewrite_of_the_same_size_is_noticed_by_its_time(
+        self, client, make_job, tmp_path
+    ):
+        fc = tmp_path / "FCe_clipA_ID_.txt"
+        record = _record(fc, "fc", "run 1")
+        make_job(id="job-a", output_dir=str(tmp_path), output_files=[record])
+
+        fc.write_text("run 2")
+        stat = fc.stat()
+        # One millisecond later: far less than a whole-second comparison
+        # would notice.
+        os.utime(fc, ns=(stat.st_atime_ns, record["mtime_ns"] + 1_000_000))
+
+        assert fc.stat().st_size == record["size"]
+        assert _listed(client, "job-a") == []
+        assert _listing(client, "job-a")["changed"] == ["FCe_clipA_ID_.txt"]
+        assert _zipped(client, "job-a") is None
+        assert _fetch(client, "job-a", "FCe_clipA_ID_.txt").status_code == 409
+
+    def test_a_file_left_by_a_failed_write_is_not_offered(
+        self, client, make_job, tmp_path
+    ):
+        """Only a write fisheye reported as finished is recorded."""
+        job = make_job(id="job-123", output_dir=str(tmp_path), output_files=[])
+        queue = _ProgressQueue([], [], [], {}, job.output_files)
+        _write(tmp_path / "20260101_job-123_clipA.csv", "half a fi")
+        queue.put(
+            {
+                "event": "export_failed",
+                "export_type": "detailed_csv",
+                "error": "[Errno 28] No space left on device",
+            }
+        )
+        good = _write(tmp_path / "FCe_clipA_ID_.txt", "complete")
+        queue.put({"event": "exported_fc_txt", "output_dir": str(good)})
+
+        assert _listed(client, "job-123") == ["FCe_clipA_ID_.txt"]
+        assert _zipped(client, "job-123") == ["FCe_clipA_ID_.txt"]
+        assert (
+            _fetch(client, "job-123", "20260101_job-123_clipA.csv").status_code == 404
+        )
+
+    def test_an_unrelated_document_in_the_folder_is_not_offered(
+        self, client, make_job, tmp_path
+    ):
+        files = [_record(tmp_path / "FCe_clipA_ID_.txt", "fc")]
+        _write(tmp_path / "field notes.docx", "private")
+        _write(tmp_path / "old" / "FCe_clipZ_ID_.txt", "an earlier season")
+        make_job(id="job-123", output_dir=str(tmp_path), output_files=files)
+
+        assert _listed(client, "job-123") == ["FCe_clipA_ID_.txt"]
+        assert _zipped(client, "job-123") == ["FCe_clipA_ID_.txt"]
+        for name in ("field notes.docx", "old/FCe_clipZ_ID_.txt"):
+            res = _fetch(client, "job-123", name)
+            assert res.status_code == 404
+            assert "private" not in res.text
+
+    def test_an_older_record_offers_only_files_named_with_its_job_id(
+        self, client, make_job, tmp_path
+    ):
+        """A record from before jobs kept a list of their files. Whose the
+        clip-named files are cannot be told, so they are not offered."""
+        for name in (
+            "20260101_120000_job-old_summary.csv",
+            "20260101_120000_job-old_clipA.csv",
+            "nested/20260101_120000_job-old_clipB.csv",
+            "job-old_params.json",
+            "FCe_clipA_ID_.txt",
+            "clipA.txt",
+            "field notes.docx",
+            "20260102_120000_job-other_summary.csv",
+            "job-other_params.json",
+            "job-old_notes.txt",
+        ):
+            _write(tmp_path / name)
+        make_job(id="job-old", output_dir=str(tmp_path))
+        expected = [
+            "20260101_120000_job-old_clipA.csv",
+            "20260101_120000_job-old_summary.csv",
+            "job-old_params.json",
+            "nested/20260101_120000_job-old_clipB.csv",
+        ]
+
+        listing = _listing(client, "job-old")
+
+        assert listing["legacy"] is True
+        assert [f["filename"] for f in listing["files"]] == expected
+        assert {f["filename"]: f["type"] for f in listing["files"]} == {
+            "20260101_120000_job-old_clipA.csv": "detailed_csv",
+            "20260101_120000_job-old_summary.csv": "summary_csv",
+            "job-old_params.json": "settings",
+            "nested/20260101_120000_job-old_clipB.csv": "detailed_csv",
+        }
+        assert _zipped(client, "job-old") == expected
+        assert (
+            _fetch(client, "job-old", "20260101_120000_job-old_summary.csv").status_code
+            == 200
+        )
+        for name in (
+            "FCe_clipA_ID_.txt",
+            "field notes.docx",
+            "20260102_120000_job-other_summary.csv",
+        ):
+            assert _fetch(client, "job-old", name).status_code == 404
+
+    def test_an_older_record_serves_nothing_from_outside_the_results_folder(
+        self, client, make_job, tmp_path
+    ):
+        """A link in the folder, named like one of the job's own files, is
+        not a file in the folder. The rule for older records goes by name,
+        so it has to check where each name leads."""
+        out = tmp_path / "out"
+        _write(out / "20260101_job-old_summary.csv", "the real summary")
+        outside = tmp_path / "elsewhere"
+        _write(outside / "secret.csv", "top secret")
+        _write(outside / "20260101_job-old_clipB.csv", "also secret")
+        try:
+            (out / "20260101_job-old_clipA.csv").symlink_to(outside / "secret.csv")
+            (out / "linked").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("this system cannot make symbolic links")
+        make_job(id="job-old", output_dir=str(out))
+
+        assert _listed(client, "job-old") == ["20260101_job-old_summary.csv"]
+        assert _zipped(client, "job-old") == ["20260101_job-old_summary.csv"]
+        for name in (
+            "20260101_job-old_clipA.csv",
+            "linked/20260101_job-old_clipB.csv",
+            "linked/secret.csv",
+        ):
+            res = _fetch(client, "job-old", name)
+            assert res.status_code == 404
+            assert "secret" not in res.text
+        res = client.get("/jobs/job-old/outputs/download-all")
+        assert b"secret" not in res.content
+
+    def test_an_older_record_follows_a_link_that_stays_inside_the_folder(
+        self, client, make_job, tmp_path
+    ):
+        """Only as far as the file it leads to, and under that file's own
+        name: the link is not a second copy to offer."""
+        out = tmp_path / "out"
+        _write(out / "runs" / "20260101_job-old_summary.csv", "the real summary")
+        try:
+            (out / "latest").symlink_to(out / "runs", target_is_directory=True)
+            (out / "20260101_job-old_copy.csv").symlink_to(out / "field notes.txt")
+        except OSError:
+            pytest.skip("this system cannot make symbolic links")
+        _write(out / "field notes.txt", "private")
+        make_job(id="job-old", output_dir=str(out))
+
+        assert _listed(client, "job-old") == ["runs/20260101_job-old_summary.csv"]
+        assert _zipped(client, "job-old") == ["runs/20260101_job-old_summary.csv"]
+        # A link named like the job's file, leading to a file that is not.
+        assert _fetch(client, "job-old", "20260101_job-old_copy.csv").status_code == 404
+
+    def test_a_results_folder_reached_through_a_link_still_works(
+        self, client, make_job, tmp_path
+    ):
+        real = tmp_path / "real"
+        _write(real / "20260101_job-old_summary.csv", "the real summary")
+        recorded = [_record(real / "FCe_clipA_ID_.txt", "fc")]
+        try:
+            (tmp_path / "out").symlink_to(real, target_is_directory=True)
+        except OSError:
+            pytest.skip("this system cannot make symbolic links")
+        make_job(id="job-old", output_dir=str(tmp_path / "out"))
+        make_job(id="job-new", output_dir=str(tmp_path / "out"), output_files=recorded)
+
+        assert _listed(client, "job-old") == ["20260101_job-old_summary.csv"]
+        assert (
+            _fetch(client, "job-old", "20260101_job-old_summary.csv").text
+            == "the real summary"
+        )
+        assert _listed(client, "job-new") == ["FCe_clipA_ID_.txt"]
+
+    def test_a_job_that_wrote_nothing_offers_nothing(self, client, make_job, tmp_path):
+        """An empty list is not a missing one. A job that failed to save
+        anything must never fall back to the rule for older records, even
+        with files in the folder that rule would pick up."""
+        for name in (
+            "20260101_120000_job-new_summary.csv",
+            "20260101_120000_job-new_clipA.csv",
+            "job-new_params.json",
+            "FCe_clipA_ID_.txt",
+        ):
+            _write(tmp_path / name)
+        make_job(id="job-new", output_dir=str(tmp_path), output_files=[])
+
+        assert _listing(client, "job-new") == {
+            "files": [],
+            "changed": [],
+            "legacy": False,
+        }
+        assert _zipped(client, "job-new") is None
+        assert (
+            _fetch(client, "job-new", "20260101_120000_job-new_summary.csv").status_code
+            == 404
+        )
+
+    def test_an_empty_list_survives_a_restart_as_an_empty_list(self, isolated_dirs):
+        from fisheye_ui.job_manager import Job, JobManager
+
+        manager = JobManager()
+        for job_id, output_files in (("job-new", []), ("job-old", None)):
+            manager._persist(
+                Job(
+                    id=job_id,
+                    status=JobStatus.COMPLETED,
+                    created_at=datetime(2026, 1, 1),
+                    config={},
+                    output_files=output_files,
+                )
+            )
+        # An older record has no such field at all.
+        path = isolated_dirs["jobs_dir"] / "job-old.json"
+        record = json.loads(path.read_text())
+        del record["output_files"]
+        path.write_text(json.dumps(record))
+
+        reloaded = JobManager()
+
+        assert reloaded.get_job("job-new").output_files == []
+        assert reloaded.get_job("job-old").output_files is None
+
+    def test_a_recorded_path_outside_the_results_folder_is_refused(
+        self, client, make_job, tmp_path
+    ):
+        out = tmp_path / "out"
+        inside = _record(out / "FCe_clipA_ID_.txt", "fc")
+        outside = _record(tmp_path / "elsewhere" / "secret.txt", "fc", "top secret")
+        make_job(id="job-123", output_dir=str(out), output_files=[inside, outside])
+
+        assert _listed(client, "job-123") == ["FCe_clipA_ID_.txt"]
+        assert _zipped(client, "job-123") == ["FCe_clipA_ID_.txt"]
+        for name in ("../elsewhere/secret.txt", "secret.txt", "elsewhere/secret.txt"):
+            res = _fetch(client, "job-123", name)
+            assert res.status_code in (400, 404)
+            assert "top secret" not in res.text
+
+    def test_a_record_that_makes_no_sense_is_skipped(self, client, make_job, tmp_path):
+        good = _record(tmp_path / "FCe_clipA_ID_.txt", "fc")
+        make_job(
+            id="job-123",
+            output_dir=str(tmp_path),
+            output_files=[{"type": "fc"}, "not a record", good],
+        )
+
+        assert _listed(client, "job-123") == ["FCe_clipA_ID_.txt"]
+
+
+def _summary(**changes):
+    summary = {
+        "revision": 0,
+        "files_total": 0,
+        "files_complete": 0,
+        "files_skipped": 0,
+        "job_finished": False,
+        "file_failures": [],
+        "export_failures": [],
+    }
+    summary.update(changes)
+    return summary
+
+
+def _read_until_done(ws):
+    messages = []
+    while True:
+        messages.append(json.loads(ws.receive_text()))
+        if messages[-1]["event"] == "done":
+            return messages
+
+
+class TestJobSummary:
+    def test_get_job_returns_the_summary(self, client, make_job):
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            progress_queue=_ProgressQueue([], [], [], {}),
+        )
+        job.progress_queue.put({"event": "files_discovered", "num_files": 3})
+        job.progress_queue.put({"event": "FC_txt_exists_already", "file": "a.aris"})
+
+        body = client.get("/jobs/job-123").json()
+
+        assert body["summary"] == _summary(revision=2, files_total=3, files_skipped=1)
+
+    def test_requests_are_answered_while_an_event_is_being_recorded(
+        self, client, make_job
+    ):
+        """These run on the event loop. Waiting there for the job's thread
+        would stall the whole server, not just this request."""
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            progress_queue=_ProgressQueue([], [], [], {}),
+        )
+        q = job.progress_queue
+        q.put({"event": "files_discovered", "num_files": 3})
+        recording, release = threading.Event(), threading.Event()
+        real = q._record_export_outcome
+
+        def stuck(item):
+            recording.set()
+            release.wait(10)
+            real(item)
+
+        q._record_export_outcome = stuck
+        writer = threading.Thread(
+            target=q.put, args=({"event": "processed_file_stats"},), daemon=True
+        )
+        writer.start()
+        assert recording.wait(5)
+
+        answers = {}
+
+        def ask():
+            answers["job"] = client.get("/jobs/job-123").json()
+            with client.websocket_connect("/jobs/job-123/stream") as ws:
+                answers["stream"] = json.loads(ws.receive_text())
+
+        asker = threading.Thread(target=ask, daemon=True)
+        asker.start()
+        asker.join(5)
+        try:
+            assert not asker.is_alive(), "a request waited for the event in progress"
+            assert answers["job"]["summary"]["files_total"] == 3
+            assert answers["stream"]["summary"]["files_total"] == 3
+        finally:
+            release.set()
+            job.status = JobStatus.COMPLETED
+            writer.join(5)
+
+    def test_get_job_returns_a_saved_summary(self, client, make_job):
+        saved = _summary(revision=7, files_total=2, job_finished=True)
+        make_job(id="job-123", status=JobStatus.COMPLETED, summary=saved)
+
+        assert client.get("/jobs/job-123").json()["summary"] == saved
+
+    def test_get_job_has_no_summary_for_an_older_record(self, client, make_job):
+        make_job(id="job-123", status=JobStatus.COMPLETED)
+
+        assert client.get("/jobs/job-123").json()["summary"] is None
+
+    def test_get_job_returns_the_error_type(self, client, make_job):
+        make_job(
+            id="job-123",
+            status=JobStatus.FAILED,
+            error="nothing saved",
+            error_type="ExportFailed",
+        )
+
+        assert client.get("/jobs/job-123").json()["error_type"] == "ExportFailed"
+
+    def test_stream_sends_the_summary_on_connection(self, client, make_job):
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            progress_queue=_ProgressQueue([], [], [], {}),
+        )
+        job.progress_queue.put({"event": "files_discovered", "num_files": 3})
+        # Read by an earlier viewer: this one never sees the event itself.
+        job.progress_queue.get()
+
+        with client.websocket_connect("/jobs/job-123/stream") as ws:
+            first = json.loads(ws.receive_text())
+            job.status = JobStatus.COMPLETED
+            _read_until_done(ws)
+
+        assert first == {
+            "event": "summary",
+            "summary": _summary(revision=1, files_total=3),
+        }
+
+    def test_stream_sends_the_summary_when_it_changes(self, client, make_job):
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            progress_queue=_ProgressQueue([], [], [], {}),
+        )
+
+        with client.websocket_connect("/jobs/job-123/stream") as ws:
+            assert json.loads(ws.receive_text())["summary"]["revision"] == 0
+
+            job.progress_queue.put({"event": "files_discovered", "num_files": 3})
+            assert json.loads(ws.receive_text()) == {
+                "event": "files_discovered",
+                "num_files": 3,
+            }
+            assert json.loads(ws.receive_text()) == {
+                "event": "summary",
+                "summary": _summary(revision=1, files_total=3),
+            }
+
+            # An event that changes nothing in the summary sends no new one.
+            job.progress_queue.put({"event": "initialized_tracker"})
+            assert json.loads(ws.receive_text()) == {"event": "initialized_tracker"}
+
+            job.progress_queue.put({"event": "processed_file_stats", "file_index": 0})
+            assert json.loads(ws.receive_text())["event"] == "processed_file_stats"
+            assert json.loads(ws.receive_text())["summary"] == _summary(
+                revision=2, files_total=3, files_complete=1
+            )
+
+            job.status = JobStatus.COMPLETED
+            _read_until_done(ws)
+
+    def test_stream_sends_the_summary_before_done(self, client, make_job):
+        """Whatever was sent before, so a page that has just connected to a
+        finished job has the final picture when it is told the outcome."""
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            progress_queue=_ProgressQueue([], [], [], {}),
+        )
+        job.progress_queue.put({"event": "files_discovered", "num_files": 1})
+        job.progress_queue.put({"event": "job_finished", "duration_sec": 2})
+        job.status = JobStatus.COMPLETED
+
+        with client.websocket_connect("/jobs/job-123/stream") as ws:
+            messages = _read_until_done(ws)
+
+        final = _summary(revision=2, files_total=1, job_finished=True)
+        assert messages[-2] == {"event": "summary", "summary": final}
+        assert messages[-1]["event"] == "done"
+
+    def test_stream_of_a_reloaded_job_sends_its_saved_summary(self, client, make_job):
+        saved = _summary(revision=9, files_total=2, files_skipped=1, job_finished=True)
+        make_job(id="job-123", status=JobStatus.COMPLETED, summary=saved)
+
+        with client.websocket_connect("/jobs/job-123/stream") as ws:
+            messages = _read_until_done(ws)
+
+        assert messages[0] == {"event": "summary", "summary": saved}
+        assert messages[-2] == {"event": "summary", "summary": saved}
+
+    def test_two_viewers_both_end_with_the_same_summary(self, client, make_job):
+        """The events themselves go to whichever viewer reads them first;
+        the summary must not depend on which one that was."""
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            progress_queue=_ProgressQueue([], [], [], {}),
+        )
+        events = [
+            {"event": "files_discovered", "num_files": 2},
+            {"event": "processed_file_stats", "file_index": 0},
+            {
+                "event": "safe_execution_failed",
+                "function": "_run",
+                "error": "CUDA out of memory",
+                "retries": 3,
+            },
+            {"event": "job_finished", "duration_sec": 4},
+        ]
+
+        with client.websocket_connect("/jobs/job-123/stream") as first:
+            with client.websocket_connect("/jobs/job-123/stream") as second:
+                assert json.loads(first.receive_text())["event"] == "summary"
+                assert json.loads(second.receive_text())["event"] == "summary"
+                for event in events:
+                    job.progress_queue.put(event)
+                    time.sleep(0.05)
+                job.status = JobStatus.COMPLETED
+                seen_by_first = _read_until_done(first)
+                seen_by_second = _read_until_done(second)
+
+        final = _summary(
+            revision=4,
+            files_total=2,
+            files_complete=1,
+            job_finished=True,
+            file_failures=[
+                {
+                    "file": None,
+                    "error": "CUDA out of memory",
+                    "unreadable": False,
+                    "cause": None,
+                }
+            ],
+        )
+        for messages in (seen_by_first, seen_by_second):
+            assert messages[-2] == {"event": "summary", "summary": final}
+            revisions = [
+                m["summary"]["revision"] for m in messages if m["event"] == "summary"
+            ]
+            assert revisions == sorted(revisions)
+        # Between them they saw each event exactly once.
+        forwarded = [
+            m
+            for m in seen_by_first + seen_by_second
+            if m["event"] not in ("summary", "done")
+        ]
+        assert sorted(m["event"] for m in forwarded) == sorted(
+            e["event"] for e in events
+        )
 
 
 class TestStreamJobProgress:
@@ -349,13 +1424,86 @@ class TestStreamJobProgress:
 
             job.status = JobStatus.COMPLETED
             final = json.loads(ws.receive_text())
-            assert final == {"event": "done", "status": "completed", "error": None}
+            assert final == {
+                "event": "done",
+                "status": "completed",
+                "error": None,
+                "error_type": None,
+            }
 
     def test_done_event_reports_failure_error(self, client, make_job):
         job = make_job(id="job-123", status=JobStatus.RUNNING)
         job.status = JobStatus.FAILED
         job.error = "boom"
+        job.error_type = "RuntimeError"
 
         with client.websocket_connect("/jobs/job-123/stream") as ws:
             final = json.loads(ws.receive_text())
-            assert final == {"event": "done", "status": "failed", "error": "boom"}
+            assert final == {
+                "event": "done",
+                "status": "failed",
+                "error": "boom",
+                "error_type": "RuntimeError",
+            }
+
+
+class TestInterruptedJobRoutes:
+    """A job that was running when FishEye stopped, as the routes serve it
+    once FishEye has started again."""
+
+    def _reloaded(self, make_job, tmp_path):
+        files = [
+            _record(tmp_path / "job-123_params.json", "settings", "{}"),
+            _record(tmp_path / "FCe_clipA_ID_.txt", "fc", "fc for clipA"),
+        ]
+        job = make_job(
+            id="job-123",
+            status=JobStatus.RUNNING,
+            config={"export_options": ["fc"]},
+            output_dir=str(tmp_path),
+            output_files=files,
+            summary={
+                "revision": 4,
+                "files_total": 6,
+                "files_complete": 1,
+                "files_skipped": 0,
+                "job_finished": False,
+                "file_failures": [],
+                "export_failures": [],
+            },
+        )
+        job_manager._persist(job)
+        job_manager._jobs.clear()
+        job_manager._reload_from_disk()
+
+    def test_the_job_says_it_was_interrupted_and_how_far_it_got(
+        self, client, make_job, tmp_path
+    ):
+        self._reloaded(make_job, tmp_path)
+
+        body = client.get("/jobs/job-123").json()
+        assert body["status"] == "failed"
+        assert body["error_type"] == "Interrupted"
+        assert "interrupted" in body["error"]
+        assert body["summary"]["files_complete"] == 1
+        assert body["summary"]["files_total"] == 6
+
+    def test_the_files_it_had_written_are_listed_and_download(
+        self, client, make_job, tmp_path
+    ):
+        self._reloaded(make_job, tmp_path)
+
+        listed = client.get("/jobs/job-123/outputs").json()
+        assert sorted(f["filename"] for f in listed["files"]) == [
+            "FCe_clipA_ID_.txt",
+            "job-123_params.json",
+        ]
+
+        one = client.get("/jobs/job-123/outputs/FCe_clipA_ID_.txt")
+        assert one.status_code == 200
+        assert one.text == "fc for clipA"
+
+        everything = client.get("/jobs/job-123/outputs/download-all")
+        assert everything.status_code == 200
+        with zipfile.ZipFile(BytesIO(everything.content)) as zf:
+            assert sorted(zf.namelist()) == ["FCe_clipA_ID_.txt", "job-123_params.json"]

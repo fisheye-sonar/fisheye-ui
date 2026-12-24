@@ -1,9 +1,105 @@
-import { useEffect, useState } from 'react'
-import { buildClips, computeTotals, formatBytes, labelForFile, outputUrl, parseCsv } from './resultsUtils'
+import { useEffect, useRef, useState } from 'react'
+import {
+  buildClips,
+  computeTotals,
+  describeExportFailureGroup,
+  describeSavedExports,
+  fetchOutput,
+  filterOtherFiles,
+  formatBytes,
+  groupExportFailures,
+  describeChangedOutputs,
+  describeExportOutcome,
+  findSummaryFile,
+  interruptedCountsNote,
+  labelForFile,
+  LAST_SAVED_PROGRESS_NOTE,
+  LEGACY_OUTPUTS_NOTE,
+  loadJob,
+  loadOutputFiles,
+  otherOutputFiles,
+  outputSaveName,
+  outputUrl,
+  parseCsv,
+  sharedExportFailureCause,
+  showsFilter,
+  zipSaveName,
+} from './resultsUtils'
+import { INTERRUPTED } from './progressUtils'
 
+// What the ZIP of every file is filed under among the downloads in flight.
+// A single file is filed under its name, which is never empty.
+const ALL_FILES = ''
+
+const DOWNLOAD_LINK_CLASS =
+  'px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900 transition-colors'
+
+// Hands a fetched file to the browser to save, and returns the temporary
+// address it was given under. The caller releases the address later.
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  return url
+}
+
+// A Download control. It stays a real link, so "Save link as" still works,
+// but a click is handled by the page (see fetchOutput) so that a failure
+// can be shown.
+function DownloadLink({ href, busy, onDownload, children }) {
+  return (
+    <a
+      download
+      href={href}
+      aria-busy={busy || undefined}
+      onClick={event => {
+        event.preventDefault()
+        onDownload()
+      }}
+      className={DOWNLOAD_LINK_CLASS}
+    >
+      {busy ? 'Preparing…' : children}
+    </a>
+  )
+}
+
+export function ExportFailureList({ failures }) {
+  const groups = groupExportFailures(failures)
+  const sharedCause = sharedExportFailureCause(groups)
+  return (
+    <>
+      <ul className="space-y-1.5">
+        {groups.map(group => (
+          <li key={group.key} className="break-words">
+            <p>{describeExportFailureGroup(group)}</p>
+            {!sharedCause && group.hint && <p>{group.hint}</p>}
+            {!sharedCause && group.error && (
+              <p className="text-xs text-red-600">Error: {group.error}</p>
+            )}
+            {group.details.length > 0 && (
+              <details className="text-xs">
+                <summary className="cursor-pointer">File errors</summary>
+                {group.details.map((detail, i) => <p key={i}>{detail}</p>)}
+              </details>
+            )}
+          </li>
+        ))}
+      </ul>
+      {sharedCause?.hint && <p>{sharedCause.hint}</p>}
+      {sharedCause?.error && <p className="text-xs text-red-600">Error: {sharedCause.error}</p>}
+    </>
+  )
+}
+
+// `data` is the file's text once loaded. Until then it is { loading: true },
+// or { error: message } if it could not be loaded.
 function FilePreview({ filename, data }) {
-  if (data === 'loading') return <p className="text-xs text-gray-400 mt-2 px-1">Loading…</p>
-  if (data === 'error') return <p className="text-xs text-red-500 mt-2 px-1">Could not load file.</p>
+  if (data.loading) return <p className="text-xs text-gray-400 mt-2 px-1">Loading…</p>
+  if (data.error) return <p className="text-xs text-red-500 mt-2 px-1">{data.error}</p>
 
   if (!filename.endsWith('.csv')) {
     return (
@@ -38,75 +134,150 @@ function FilePreview({ filename, data }) {
   )
 }
 
-function OutputFileRow({ jobId, file, expandedData, onToggleView }) {
+// `showName` adds the file's name under its label, for a row that stands
+// under no recording's heading and would otherwise say only "FC file".
+function OutputFileRow({ jobId, file, expandedData, onToggleView, downloading, onDownload, showName }) {
   return (
     <div>
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="text-sm text-gray-700">{labelForFile(file.filename)}</div>
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-sm text-gray-700">{labelForFile(file.filename, file.type)}</div>
+          {showName && <div className="text-xs text-gray-500 break-all">{outputSaveName(file.filename)}</div>}
           <div className="text-xs text-gray-400">{formatBytes(file.size_bytes)}</div>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 shrink-0">
           <button
             onClick={() => onToggleView(file.filename)}
             className="px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900 transition-colors"
           >
-            {expandedData ? 'Hide' : 'View'}
+            {expandedData !== undefined ? 'Hide' : 'View'}
           </button>
-          <a
+          <DownloadLink
             href={outputUrl(jobId, file.filename)}
-            className="px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900 transition-colors"
+            busy={downloading.has(file.filename)}
+            onDownload={() => onDownload(file)}
           >
             Download
-          </a>
+          </DownloadLink>
         </div>
       </div>
-      {expandedData && <FilePreview filename={file.filename} data={expandedData} />}
+      {expandedData !== undefined && <FilePreview filename={file.filename} data={expandedData} />}
     </div>
   )
 }
 
-export default function ResultsPanel({ jobId }) {
+// onJobLoad(ok), if given, is told whether the job itself could be loaded,
+// so the caller can keep its own summary on screen when it could not.
+export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
+  // The job (counts, and what could not be saved) and the list of output
+  // files load separately, and each is shown as soon as it arrives. The
+  // listing reads the results folder, so it is the one that fails or hangs
+  // when that folder's drive has gone - which must not take the counts
+  // with it. See loadJob and loadOutputFiles.
   const [job, setJob] = useState(null)
-  const [outputFiles, setOutputFiles] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState(null)
+  const [jobLoading, setJobLoading] = useState(true)
+  const [jobError, setJobError] = useState(null)
+  // null while the files are being listed, then { files } or { error }.
+  const [listing, setListing] = useState(null)
+  const [listingAttempt, setListingAttempt] = useState(0)
   const [expanded, setExpanded] = useState({})
   const [openClips, setOpenClips] = useState(() => new Set())
   const [filter, setFilter] = useState('')
+  // Downloads the page is fetching, by file name (ALL_FILES for the ZIP),
+  // and the latest one that failed: { title, message } or null.
+  const [downloading, setDownloading] = useState(() => new Set())
+  const [downloadError, setDownloadError] = useState(null)
+  // What the downloads hold until the panel closes: the requests still in
+  // flight, and the temporary addresses of the files already handed to the
+  // browser. An address is kept, not released after a set time, because the
+  // desktop app's Save dialog can stay open for any length of time.
+  const downloads = useRef({ inFlight: new Map(), urls: [], closed: false })
+  // The View request in flight for each file, so that Hide can stop it.
+  const views = useRef(new Map())
+
+  useEffect(() => {
+    const state = downloads.current
+    const viewing = views.current
+    state.closed = false
+    return () => {
+      state.closed = true
+      viewing.forEach(controller => controller.abort())
+      viewing.clear()
+      state.inFlight.forEach(controller => controller.abort())
+      state.inFlight.clear()
+      state.urls.forEach(url => URL.revokeObjectURL(url))
+      state.urls = []
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
-
-    async function load() {
-      try {
-        const [jobRes, outputsRes] = await Promise.all([
-          fetch(`/jobs/${jobId}`),
-          fetch(`/jobs/${jobId}/outputs`),
-        ])
-        if (!jobRes.ok || !outputsRes.ok) throw new Error('request failed')
-        const jobData = await jobRes.json()
-        const outputsData = await outputsRes.json()
-        if (!cancelled) {
-          setJob(jobData)
-          setOutputFiles(outputsData.files ?? [])
-          // Auto-expand when there's only one clip — collapsing it would just
-          // add a click to reach a download that's otherwise front and center.
-          const jobResults = jobData.results ?? []
-          if (jobResults.length === 1) {
-            setOpenClips(new Set([jobResults[0]['Source.Name']]))
-          }
-        }
-      } catch {
-        if (!cancelled) setLoadError('Could not load results for this job.')
-      } finally {
-        if (!cancelled) setLoading(false)
+    const request = terminalJob?.id === jobId ? Promise.resolve({ job: terminalJob }) : loadJob(jobId)
+    request.then(({ job: loaded, error }) => {
+      if (cancelled) return
+      setJob(loaded ?? null)
+      setJobError(error ?? null)
+      setJobLoading(false)
+      // Auto-expand when there's only one clip — collapsing it would just
+      // add a click to reach a download that's otherwise front and center.
+      const jobResults = loaded?.results ?? []
+      if (jobResults.length === 1) {
+        setOpenClips(new Set([jobResults[0]['Source.Name']]))
       }
-    }
-
-    load()
+      onJobLoad?.(!error)
+    })
     return () => { cancelled = true }
-  }, [jobId])
+  }, [jobId, terminalJob, onJobLoad])
+
+  useEffect(() => {
+    let cancelled = false
+    loadOutputFiles(jobId).then(result => {
+      if (!cancelled) setListing(result)
+    })
+    return () => { cancelled = true }
+  }, [jobId, listingAttempt])
+
+  function retryListing() {
+    setListing(null)
+    setListingAttempt(attempt => attempt + 1)
+  }
+
+  // Lists the files again without clearing the list on screen first, for
+  // when a download shows the list to be out of date.
+  function refreshListing() {
+    setListingAttempt(attempt => attempt + 1)
+  }
+
+  async function download(key, url, kind, saveAs, title) {
+    const state = downloads.current
+    if (state.inFlight.has(key)) return
+    const controller = new AbortController()
+    state.inFlight.set(key, controller)
+    setDownloading(new Set(state.inFlight.keys()))
+    setDownloadError(null)
+    const result = await fetchOutput(url, kind, fetch, { signal: controller.signal })
+    if (state.closed) return
+    state.inFlight.delete(key)
+    setDownloading(new Set(state.inFlight.keys()))
+    if (result.cancelled) return
+    if (result.blob) {
+      state.urls.push(saveBlob(result.blob, saveAs))
+      return
+    }
+    setDownloadError({ title, message: result.error })
+    if (result.stale) refreshListing()
+  }
+
+  function downloadFile(file) {
+    const name = outputSaveName(file.filename)
+    download(file.filename, outputUrl(jobId, file.filename), 'file', name, `${name} was not downloaded`)
+  }
+
+  function downloadAll() {
+    download(ALL_FILES, zipUrl, 'zip', zipSaveName(jobId), 'The ZIP of this job\'s files was not downloaded')
+  }
+
+  const outputFiles = listing?.files ?? []
 
   function toggleClip(sourceName) {
     setOpenClips(prev => {
@@ -118,7 +289,11 @@ export default function ResultsPanel({ jobId }) {
   }
 
   async function toggleView(filename) {
-    if (expanded[filename]) {
+    if (expanded[filename] !== undefined) {
+      // Hidden while its contents were still on the way: stop the request,
+      // or its answer would open the preview again.
+      views.current.get(filename)?.abort()
+      views.current.delete(filename)
       setExpanded(prev => {
         const next = { ...prev }
         delete next[filename]
@@ -127,21 +302,42 @@ export default function ResultsPanel({ jobId }) {
       return
     }
 
-    setExpanded(prev => ({ ...prev, [filename]: 'loading' }))
-    try {
-      const res = await fetch(outputUrl(jobId, filename))
-      if (!res.ok) throw new Error('request failed')
-      const text = await res.text()
-      setExpanded(prev => ({ ...prev, [filename]: text }))
-    } catch {
-      setExpanded(prev => ({ ...prev, [filename]: 'error' }))
+    setExpanded(prev => ({ ...prev, [filename]: { loading: true } }))
+    const action = 'Could not load this file'
+    const controller = new AbortController()
+    views.current.set(filename, controller)
+    const result = await fetchOutput(outputUrl(jobId, filename), 'file', fetch, { action, signal: controller.signal })
+    // Hidden, or hidden and opened again, since this request was made.
+    const superseded = () => views.current.get(filename) !== controller
+    if (result.cancelled || superseded()) return
+    let shown = { error: result.error }
+    if (result.blob) {
+      try {
+        shown = await result.blob.text()
+      } catch {
+        shown = { error: `${action}: its contents could not be read as text.` }
+      }
+      // Reading a large file takes a moment, and Hide can land in it.
+      if (superseded()) return
     }
+    views.current.delete(filename)
+    setExpanded(prev => ({ ...prev, [filename]: shown }))
   }
 
-  const summaryFile = outputFiles.find(f => f.filename.endsWith('_summary.csv'))
+  const summaryFile = findSummaryFile(outputFiles)
+  const changedNote = describeChangedOutputs(listing?.changed)
   const results = job?.results ?? []
-  const clips = buildClips(results, outputFiles)
+  const clips = buildClips(results, outputFiles, jobId)
+  const otherFiles = otherOutputFiles(outputFiles, summaryFile, clips)
+  const filteredOtherFiles = filterOtherFiles(otherFiles, filter)
+  // A job that was running when FishEye stopped: it has no counts, and its
+  // files are the ones on record when its progress was last saved.
+  const interrupted = job?.error_type === INTERRUPTED
   const totals = computeTotals(results)
+  const savedExports = describeSavedExports(job?.exports_saved)
+  const exportOutcome = describeExportOutcome({ interrupted, savedExports, hasCounts: results.length > 0 })
+  const zipUrl = `/jobs/${jobId}/outputs/download-all`
+  const fileRowProps = { jobId, onToggleView: toggleView, downloading, onDownload: downloadFile }
 
   // Totals above always reflect every clip — only the row lists below are
   // narrowed by the filter, so the summary stays trustworthy while searching.
@@ -152,15 +348,15 @@ export default function ResultsPanel({ jobId }) {
 
   return (
     <div className="space-y-6">
-      {loading && <p className="text-sm text-gray-500">Loading results…</p>}
+      {jobLoading && <p className="text-sm text-gray-500">Loading results…</p>}
 
-      {loadError && (
-        <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{loadError}</p>
+      {jobError && (
+        <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{jobError}</p>
       )}
 
-      {!loading && !loadError && (
+      {!jobLoading && !jobError && (
         <>
-          {clips.length > 1 && (
+          {showsFilter(clips, otherFiles, filter) && (
             <input
               type="text"
               value={filter}
@@ -168,6 +364,17 @@ export default function ResultsPanel({ jobId }) {
               placeholder="Filter results by ARIS or DDF name…"
               className="w-full text-sm rounded-lg border border-gray-300 px-3 py-1.5 text-gray-700 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-200 focus:border-blue-400"
             />
+          )}
+
+          {job?.export_failures?.length > 0 && (
+            <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 space-y-1.5">
+              <p className="font-medium">{exportOutcome.title}</p>
+              <ExportFailureList failures={job.export_failures} />
+              {exportOutcome.note && <p>{exportOutcome.note}</p>}
+              <p>
+                If a file listed above is in the results folder anyway, it may be incomplete.
+              </p>
+            </div>
           )}
 
           <div>
@@ -209,7 +416,9 @@ export default function ResultsPanel({ jobId }) {
                 </table>
               </div>
             ) : (
-              <p className="text-sm text-gray-500">No count summary is available for this run.</p>
+              <p className="text-sm text-gray-500">
+                {interrupted ? interruptedCountsNote(listing) : 'No count summary is available for this run.'}
+              </p>
             )}
           </div>
 
@@ -217,71 +426,129 @@ export default function ResultsPanel({ jobId }) {
             <div className="flex items-center justify-between mb-1">
               <h2 className="text-sm font-medium text-gray-700">Downloads</h2>
               {outputFiles.length > 1 && (
-                <a
-                  href={`/jobs/${jobId}/outputs/download-all`}
-                  className="px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900 transition-colors"
-                >
+                <DownloadLink href={zipUrl} busy={downloading.has(ALL_FILES)} onDownload={downloadAll}>
                   Download all
-                </a>
+                </DownloadLink>
               )}
             </div>
-            <p className="text-xs text-gray-400 mb-3">
-              These files are already saved to your output folder — download a copy here only if you need one elsewhere.
-            </p>
-            <div className="space-y-3">
-              {summaryFile && (
-                <div className="rounded-lg border border-gray-200 px-3 py-2">
-                  <OutputFileRow
-                    jobId={jobId}
-                    file={summaryFile}
-                    expandedData={expanded[summaryFile.filename]}
-                    onToggleView={toggleView}
-                  />
-                </div>
-              )}
 
-              <div className="max-h-96 overflow-y-auto space-y-3 pr-1">
-                {filteredClips.length === 0 && clips.length > 0 && (
-                  <p className="text-xs text-gray-400">No clips match “{filter}”.</p>
+            {downloadError && (
+              <div role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 space-y-1 mb-3">
+                <p className="font-medium break-words">{downloadError.title}</p>
+                <p>{downloadError.message}</p>
+              </div>
+            )}
+            {interrupted && (
+              <p className="text-xs text-gray-500 bg-gray-50 rounded-lg px-3 py-2 mb-3">{LAST_SAVED_PROGRESS_NOTE}</p>
+            )}
+            {listing === null && <p className="text-xs text-gray-400">Listing files…</p>}
+
+            {listing?.error && (
+              <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 space-y-2">
+                <p>{listing.error}</p>
+                <button
+                  type="button"
+                  onClick={retryListing}
+                  className="px-3 py-1.5 text-sm rounded-lg border border-red-200 bg-white text-red-700 hover:bg-red-100 transition-colors"
+                >
+                  Try again
+                </button>
+              </div>
+            )}
+
+            {listing?.files && (
+              <>
+                <p className="text-xs text-gray-400 mb-3">
+                  {outputFiles.length > 0
+                    ? 'These files are already saved to your output folder — download a copy here only if you need one elsewhere.'
+                    : 'This job has no output files to download.'}
+                </p>
+                {changedNote && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3">
+                    {changedNote}
+                  </p>
                 )}
+                {listing.legacy && (
+                  <p className="text-xs text-gray-500 bg-gray-50 rounded-lg px-3 py-2 mb-3">{LEGACY_OUTPUTS_NOTE}</p>
+                )}
+                <div className="space-y-3">
+                  {summaryFile && (
+                    <div className="rounded-lg border border-gray-200 px-3 py-2">
+                      <OutputFileRow
+                        {...fileRowProps}
+                        file={summaryFile}
+                        expandedData={expanded[summaryFile.filename]}
+                      />
+                    </div>
+                  )}
 
-                {filteredClips.map(clip => {
-                  const isOpen = openClips.has(clip.sourceName)
-                  return (
-                    <div key={clip.sourceName} className="rounded-lg border border-gray-200 px-3 py-2">
-                      <button
-                        onClick={() => toggleClip(clip.sourceName)}
-                        className="w-full flex items-center justify-between text-sm font-medium text-gray-700"
-                      >
-                        {clip.sourceName}
-                        <svg
-                          className={`w-4 h-4 text-gray-400 transition-transform ${isOpen ? 'rotate-180' : ''}`}
-                          fill="none" stroke="currentColor" viewBox="0 0 24 24"
-                        >
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-                        </svg>
-                      </button>
-                      {isOpen && (
-                        <div className="space-y-3 mt-2">
-                          {clip.files.map(f => (
-                            <OutputFileRow
-                              key={f.filename}
-                              jobId={jobId}
-                              file={f}
-                              expandedData={expanded[f.filename]}
-                              onToggleView={toggleView}
-                            />
-                          ))}
-                          {clip.files.length === 0 && (
-                            <p className="text-xs text-gray-400">No output files found for this clip.</p>
+                  <div className="max-h-96 overflow-y-auto space-y-3 pr-1">
+                    {filteredClips.length === 0 && clips.length > 0 && (
+                      <p className="text-xs text-gray-400">No clips match “{filter}”.</p>
+                    )}
+
+                    {filteredClips.map(clip => {
+                      const isOpen = openClips.has(clip.sourceName)
+                      return (
+                        <div key={clip.sourceName} className="rounded-lg border border-gray-200 px-3 py-2">
+                          <button
+                            onClick={() => toggleClip(clip.sourceName)}
+                            className="w-full flex items-center justify-between text-sm font-medium text-gray-700"
+                          >
+                            {clip.sourceName}
+                            <svg
+                              className={`w-4 h-4 text-gray-400 transition-transform ${isOpen ? 'rotate-180' : ''}`}
+                              fill="none" stroke="currentColor" viewBox="0 0 24 24"
+                            >
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                            </svg>
+                          </button>
+                          {isOpen && (
+                            <div className="space-y-3 mt-2">
+                              {clip.files.map(f => (
+                                <OutputFileRow
+                                  key={f.filename}
+                                  {...fileRowProps}
+                                  file={f}
+                                  expandedData={expanded[f.filename]}
+                                />
+                              ))}
+                              {clip.files.length === 0 && (
+                                <p className="text-xs text-gray-400">No output files found for this clip.</p>
+                              )}
+                            </div>
                           )}
                         </div>
-                      )}
+                      )
+                    })}
+                  </div>
+
+                  {/* Whatever has no other place above: the job's settings
+                      file, and any output whose clip is not in the counts. */}
+                  {otherFiles.length > 0 && (
+                    <div className="rounded-lg border border-gray-200 px-3 py-2 space-y-3">
+                      <div className="text-sm font-medium text-gray-700">Other files</div>
+                      {/* Named, scrolling and filtered: for an interrupted
+                          job this is every file it wrote. */}
+                      <div className="max-h-96 overflow-y-auto space-y-3 pr-1">
+                        {filteredOtherFiles.map(f => (
+                          <OutputFileRow
+                            key={f.filename}
+                            {...fileRowProps}
+                            file={f}
+                            expandedData={expanded[f.filename]}
+                            showName
+                          />
+                        ))}
+                        {filteredOtherFiles.length === 0 && (
+                          <p className="text-xs text-gray-400">No files match “{filter}”.</p>
+                        )}
+                      </div>
                     </div>
-                  )
-                })}
-              </div>
-            </div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </>
       )}

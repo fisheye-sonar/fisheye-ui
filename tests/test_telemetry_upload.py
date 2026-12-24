@@ -530,8 +530,13 @@ class TestOptOutClearsOutbox:
 class TestJobEnqueuesReport:
     def _run(self, tmp_path, monkeypatch):
         def fake_run_job(config, job_id, configure_logging=True):
-            out = Path(config["output_dir"]) / f"clip_{job_id}_summary.csv"
-            out.write_text("file_index,absolute_up,absolute_down,net_count\n0,3,1,2\n")
+            # three fish upstream, one downstream, in the one file
+            return [
+                [
+                    {"Source.Name": "clip.aris", "file_index": 0, "ID": i, "Dir": d}
+                    for i, d in enumerate(["Up", "Up", "Up", "Down"], start=1)
+                ]
+            ]
 
         monkeypatch.setattr("fisheye.runner.run_job", fake_run_job)
         manager = JobManager()

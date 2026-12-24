@@ -1,5 +1,13 @@
 const { contextBridge, webUtils, ipcRenderer } = require('electron')
 
+// The replacement backend loads a fresh document when it is ready.
+ipcRenderer.once('backend-restarting', () => {
+  const root = document.documentElement
+  if (!root) return
+  root.inert = true
+  root.style.cursor = 'wait'
+})
+
 // Electron 32+ removed the non-standard File.path property from
 // drag-and-dropped files; webUtils.getPathForFile is the replacement, but
 // it's only reachable from the main/preload process, hence this bridge.

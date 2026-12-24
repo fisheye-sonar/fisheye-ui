@@ -1,11 +1,18 @@
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron')
 const { spawn } = require('child_process')
-const http = require('http')
 const net = require('net')
 const path = require('path')
 const treeKill = require('tree-kill')
 const { checkForUpdate } = require('./updateCheck')
-const { isGpuRuntimeInstalled, runDownloadSetup, runFileSetup } = require('./gpuSetup')
+const { isGpuRuntimeInstalled, runDownloadSetup, runFileSetup, describeSetupError } = require('./gpuSetup')
+const { openBackendLog } = require('./backendLog')
+const { waitForHealth } = require('./backendHealth')
+const {
+  BackendStartError,
+  describeBackendStartFailure,
+  describeBackendCrash,
+  reloadUrl,
+} = require('./backendErrors')
 
 // Where installed apps send opt-in usage reports: the Lambda function URL
 // from deploy/telemetry/README.md, baked in at build time by
@@ -72,7 +79,10 @@ ipcMain.handle('pick-gpu-runtime-files', async () => {
   return result.filePaths
 })
 
-async function runGpuSetupAction(action, ...args) {
+// mode is 'download' or 'files': which of the two setup routes is running,
+// so a failure can be explained in terms of that route (see
+// gpuSetupErrors.js).
+async function runGpuSetupAction(mode, action, ...args) {
   const sendProgress = progress => gpuSetupWindow?.webContents.send('gpu-setup-progress', progress)
   try {
     await action(...args, sendProgress)
@@ -82,12 +92,17 @@ async function runGpuSetupAction(action, ...args) {
     gpuSetupWindow.close()
     resolve()
   } catch (err) {
-    gpuSetupWindow?.webContents.send('gpu-setup-error', { message: err.message })
+    console.error('GPU runtime setup failed:', err)
+    // { message, detail, releaseUrl }: what happened and what to do, the
+    // original error for a bug report, and the release page when the
+    // message points the user to it.
+    const sourcePaths = mode === 'files' && Array.isArray(args[0]) ? args[0] : []
+    gpuSetupWindow?.webContents.send('gpu-setup-error', describeSetupError(err, mode, sourcePaths))
   }
 }
 
-ipcMain.handle('gpu-setup-download', () => runGpuSetupAction(runDownloadSetup))
-ipcMain.handle('gpu-setup-from-files', (_event, filePaths) => runGpuSetupAction(runFileSetup, filePaths))
+ipcMain.handle('gpu-setup-download', () => runGpuSetupAction('download', runDownloadSetup))
+ipcMain.handle('gpu-setup-from-files', (_event, filePaths) => runGpuSetupAction('files', runFileSetup, filePaths))
 
 // Opens the setup window and resolves once runGpuSetupAction reports
 // success. Closing the window before that (user quits mid-setup) rejects
@@ -97,7 +112,9 @@ function openGpuSetupWindow() {
     resolveGpuSetup = resolve
     gpuSetupWindow = new BrowserWindow({
       width: 440,
-      height: 300,
+      // Tall enough for the longest failure message with its buttons; the
+      // page scrolls if one ever needs more.
+      height: 440,
       resizable: false,
       webPreferences: { preload: path.join(__dirname, 'preload.js') },
     })
@@ -119,6 +136,14 @@ function openGpuSetupWindow() {
 app.setName('FishEye')
 
 let backendProcess = null
+// What the running (or last) backend printed: a log file under userData's
+// logs/ plus its last lines in memory, for the failure dialogs. A packaged
+// app has no console, so this is the only record. See backendLog.js.
+let backendLog = null
+// Backends this file stopped itself (quitting, closing the window, giving
+// up on a slow start). Any other exit is a crash - see handleBackendCrash.
+const stoppedOnPurpose = new WeakSet()
+let quitting = false
 let win = null
 // Guards window-all-closed below: closing the GPU setup window (the only
 // window open at that point) would otherwise fire window-all-closed and
@@ -159,31 +184,26 @@ function backendPath() {
   )
 }
 
-function waitForHealth(port, timeoutMs = 120000) {
-  const deadline = Date.now() + timeoutMs
-  return new Promise((resolve, reject) => {
-    function attempt() {
-      const req = http.get(`http://127.0.0.1:${port}/health`, res => {
-        res.resume()
-        if (res.statusCode === 200) resolve()
-        else retry()
-      })
-      req.on('error', retry)
-    }
-    function retry() {
-      if (Date.now() > deadline) {
-        reject(new Error('Backend did not become healthy in time'))
-        return
-      }
-      setTimeout(attempt, 250)
-    }
-    attempt()
+// Resolves once everything a finished process printed has been read, or
+// after `ms` if a child of its own is still holding the pipes open. 'exit'
+// can arrive before the last of the output does, and those last lines are
+// the ones a failure dialog needs.
+function outputDrained(proc, ms = 500) {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms)
+    proc.once('close', () => {
+      clearTimeout(timer)
+      resolve()
+    })
   })
 }
 
 async function startBackend() {
   const port = await getFreePort()
-  backendProcess = spawn(backendPath(), [], {
+  backendLog?.close()
+  const log = openBackendLog(path.join(app.getPath('userData'), 'logs'))
+  backendLog = log
+  const options = {
     env: {
       ...process.env,
       FISHEYE_UI_NO_BROWSER: '1',
@@ -210,9 +230,25 @@ async function startBackend() {
     // working exactly like 'inherit' did.
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
+  }
+  const executable = backendPath()
+  try {
+    backendProcess = spawn(executable, [], options)
+  } catch (cause) {
+    throw new BackendStartError('spawn-error', { cause })
+  }
+  // Decoded as text here so a character split across two chunks is not
+  // mangled on its way into the log.
+  backendProcess.stdout.setEncoding('utf8')
+  backendProcess.stderr.setEncoding('utf8')
+  backendProcess.stdout.on('data', chunk => {
+    process.stdout.write(chunk)
+    log.write(chunk)
   })
-  backendProcess.stdout.on('data', chunk => process.stdout.write(chunk))
-  backendProcess.stderr.on('data', chunk => process.stderr.write(chunk))
+  backendProcess.stderr.on('data', chunk => {
+    process.stderr.write(chunk)
+    log.write(chunk)
+  })
 
   // Without a listener, an unhandled 'error' event on a ChildProcess
   // crashes the entire Electron process instantly - no dialog, no trace,
@@ -222,33 +258,150 @@ async function startBackend() {
   // normal rejection the caller's try/catch can show a real dialog for,
   // instead of silently waiting out the full health-check timeout for an
   // error that already happened.
+  const proc = backendProcess
+  let startupExit
+  let draining
   const crashed = new Promise((_, reject) => {
-    backendProcess.once('error', reject)
-    backendProcess.once('exit', (code, signal) => {
-      reject(new Error(`Backend exited before becoming healthy (code ${code}, signal ${signal})`))
+    proc.once('error', cause => reject(new BackendStartError('spawn-error', { cause })))
+    proc.once('exit', (code, signal) => {
+      // Settle the race immediately. A late health response can arrive
+      // while stderr still has the final traceback in its pipe.
+      startupExit = new BackendStartError('exited', { code, signal })
+      draining = outputDrained(proc)
+      reject(startupExit)
     })
   })
 
+  let started = false
+  const healthCheck = new AbortController()
   try {
-    await Promise.race([waitForHealth(port), crashed])
+    await Promise.race([waitForHealth(port, { signal: healthCheck.signal }), crashed])
+    if (startupExit) throw startupExit
+    started = true
   } finally {
-    backendProcess.removeAllListeners('error')
-    backendProcess.removeAllListeners('exit')
+    healthCheck.abort()
+    proc.removeAllListeners('error')
+    proc.removeAllListeners('exit')
     // Keep listening for the rest of the process's life so a later crash
-    // (mid-use, not just at startup) logs instead of taking the whole
-    // Electron app down with it the same way.
-    backendProcess.on('error', err => console.error('Backend process error:', err))
-    backendProcess.on('exit', (code, signal) => {
-      if (code !== 0 && code !== null) {
-        console.error(`Backend exited unexpectedly (code ${code}, signal ${signal})`)
-      }
+    // (mid-use, not just at startup) is reported instead of taking the
+    // whole Electron app down with it the same way.
+    proc.on('error', err => {
+      console.error('Backend process error:', err)
+      log.note(`Backend process error: ${err.message}`)
     })
+    proc.on('exit', (code, signal) => {
+      log.note(`Backend exited (code ${code}, signal ${signal})`)
+      // The backend never exits by itself, so once it is up any exit this
+      // file did not ask for is a crash - whatever the exit code, and
+      // including being killed, which has no exit code at all.
+      if (!started || stoppedOnPurpose.has(proc)) return
+      console.error(`Backend exited unexpectedly (code ${code}, signal ${signal})`)
+      outputDrained(proc).then(() => handleBackendCrash(proc, code, signal))
+    })
+    if (draining) await draining
   }
   return port
 }
 
+// The backend died while the app was in use. The window is still showing
+// its page, but nothing on it can work any more: say what happened and
+// offer to start a new backend and reload.
+async function handleBackendCrash(proc, code, signal) {
+  // A different backend is current already, or the app is on its way out.
+  if (quitting || backendProcess !== proc) return
+  backendProcess = null
+  const owner = win
+  const closed = () => quitting || !owner || owner.isDestroyed() || owner !== win
+  if (closed()) return
+
+  // Starting a replacement rotates backend.log, so preserve the path we show.
+  const logPath = backendLog?.saveCrash() ?? null
+  const { title, message, detail } = describeBackendCrash({
+    code,
+    signal,
+    tail: backendLog?.tail() ?? [],
+    logPath,
+  })
+  const RESTART = 0
+  const QUIT = 1
+  const SHOW_LOG = 2
+  let response
+  do {
+    ;({ response } = await dialog.showMessageBox(owner, {
+      type: 'error',
+      title,
+      message,
+      detail,
+      buttons: ['Restart FishEye', 'Quit', ...(logPath ? ['Show the log file'] : [])],
+      defaultId: RESTART,
+      // Closing the dialog restarts rather than quits: restarting loses
+      // nothing, since the page it reloads is already dead.
+      cancelId: RESTART,
+      noLink: true,
+    }))
+    // Showing the log does not settle anything, so ask again afterwards.
+    if (response === SHOW_LOG) shell.showItemInFolder(logPath)
+  } while (response === SHOW_LOG && !closed())
+
+  if (closed()) return
+  if (response === QUIT) {
+    app.quit()
+    return
+  }
+
+  // Preserve the job even if a reload against the dead port changes the URL.
+  const previousUrl = owner.webContents.getURL()
+  owner.webContents.send('backend-restarting')
+  try {
+    const port = await startBackend()
+    if (closed()) {
+      // Closed while the backend was starting: nothing left to serve.
+      stopBackend()
+      return
+    }
+    owner.loadURL(reloadUrl(previousUrl, port))
+  } catch (err) {
+    // On macOS closing the window stops the backend without quitting the app.
+    if (closed()) {
+      stopBackend()
+      return
+    }
+    console.error('Failed to restart backend:', err)
+    await showBackendStartFailure(err)
+    app.quit()
+  }
+}
+
+// Says why the backend never came up: what happened, what to try, and the
+// last of what the backend itself printed (see backendErrors.js).
+async function showBackendStartFailure(err) {
+  const { title, message, detail } = describeBackendStartFailure(err, {
+    tail: backendLog?.tail() ?? [],
+    logPath: backendLog?.path ?? null,
+    isPackaged: app.isPackaged,
+    backendPath: backendPath(),
+  })
+  backendLog?.note(`Failed to start: ${err?.message ?? err}`)
+  // A backend that is merely slow is still running: stop it now rather
+  // than leave it starting up behind the dialog.
+  stopBackend()
+  const logPath = backendLog?.path
+  const { response } = await dialog.showMessageBox({
+    type: 'error',
+    title,
+    message,
+    detail,
+    buttons: logPath ? ['Quit', 'Show the log file'] : ['Quit'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  })
+  if (response === 1) shell.showItemInFolder(logPath)
+}
+
 function stopBackend() {
   if (backendProcess && backendProcess.pid) {
+    stoppedOnPurpose.add(backendProcess)
     treeKill(backendProcess.pid)
     backendProcess = null
   }
@@ -300,8 +453,11 @@ app.whenReady().then(async () => {
     // Silently quitting here means a slow/failed backend start looks
     // exactly like the app never opened at all, with no way to tell why -
     // show the real reason instead.
+    // Quitting during start-up stops the backend, which looks just like a
+    // failed start: there is nothing to report.
+    if (quitting) return
     console.error('Failed to start backend:', err)
-    dialog.showErrorBox('FishEye failed to start', err.message)
+    await showBackendStartFailure(err)
     app.quit()
   }
 })
@@ -324,4 +480,7 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', stopBackend)
+app.on('before-quit', () => {
+  quitting = true
+  stopBackend()
+})
