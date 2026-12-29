@@ -1,8 +1,9 @@
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fisheye.common.file_system import (
     get_all_valid_files_in_dir,
@@ -10,6 +11,17 @@ from fisheye.common.file_system import (
     is_valid_file,
 )
 from fisheye.enums import IGNORED_DIR_NAMES, IGNORED_FILE_PREFIXES, ValidExtensions
+from fisheye.processed_files import (
+    JOURNAL_FILE_NAME,
+    FolderLock,
+    FolderScan,
+    ResultsFolderBusy,
+    ResultsFolderNeedsAttention,
+    describe_busy,
+    lock_holder,
+    recover_folder,
+    scan_folder,
+)
 
 _SUPPORTED_SUFFIXES = {e.value for e in ValidExtensions}
 
@@ -22,11 +34,20 @@ def _candidate_files(input_path: Path) -> List[Path]:
     return []
 
 
-def _prediction_marker(file: Path, output_dir: Optional[Path]) -> Path:
-    """The FC output fisheye looks for to decide a file is already
-    processed (see get_valid_files in fisheye/common/file_system.py). With
-    no output_dir, outputs sit next to each input file."""
-    return (output_dir or file.parent) / f"FCe_{file.stem}_ID_.txt"
+def _finished(files: List[Path], output_dir: Optional[Path]) -> List[Path]:
+    """Those of the files fisheye counts as finished, and so skips: the
+    results folder's record file says so, or the file has an FC count file
+    there, or an earlier summary CSV lists it (see fisheye.processed_files).
+    With no output_dir, a file's results sit next to it."""
+    scans: Dict[Path, FolderScan] = {}
+    finished = []
+    for file in files:
+        folder = output_dir or file.parent
+        if folder not in scans:
+            scans[folder] = scan_folder(folder)
+        if scans[folder].is_finished(file.name):
+            finished.append(file)
+    return finished
 
 
 def _has_miscased_suffix(file: Path) -> bool:
@@ -141,9 +162,7 @@ def discover_inputs(input_path: Path, output_dir: Optional[Path]) -> InputDiscov
     supported = _candidate_files(input_path)
     found = InputDiscovery(
         supported=supported,
-        already_processed=[
-            f for f in supported if _prediction_marker(f, output_dir).exists()
-        ],
+        already_processed=_finished(supported, output_dir),
     )
     # These walk the whole input folder, and only matter when it has to be
     # explained why nothing in it was found.
@@ -159,36 +178,192 @@ class OutputNameConflict(ValueError):
     """Two recordings or CSVs would share a result name."""
 
 
+@dataclass
+class ExistingResults:
+    """Which of a job's input recordings are already finished in its
+    results folder, and what the folder holds (see fisheye.processed_files).
+    """
+
+    files: List[Path]
+    finished: List[Path]
+    scan: FolderScan
+
+    @property
+    def remaining(self) -> List[Path]:
+        finished = set(self.finished)
+        return [f for f in self.files if f not in finished]
+
+    def unknown_counts(self) -> Dict[str, int]:
+        """How the folder's totals stand before the job: every finished
+        recording in it (not only the job's inputs), how many of them have
+        no counts on record, and how many of those are among the job's
+        inputs, which an overwrite would count again."""
+        rows = self.scan.recording_rows([f.name for f in self.files])
+        inputs = {f.name for f in self.files}
+        unknown = [row for row in rows if row.get("net_count") is None]
+        return {
+            "finished": len(rows),
+            "unknown": len(unknown),
+            "unknown_in_input": sum(
+                1 for row in unknown if row["Source.Name"] in inputs
+            ),
+        }
+
+    def protected_echotastic(self) -> Dict[str, Any]:
+        """The input recordings whose Echotastic file in the folder FishEye
+        will leave where it is, because it may hold an analyst's marks:
+        how many, and each reason found."""
+        reasons: List[str] = []
+        count = 0
+        for file in self.files:
+            reason = self.scan.echotastic_protected(file.name)
+            if reason:
+                count += 1
+                if reason not in reasons:
+                    reasons.append(reason)
+        return {"count": count, "reasons": reasons}
+
+
+class ResultsFolderUnusable(ValueError):
+    """The results folder cannot be written to now: another job has it, or
+    an interrupted job left it needing attention. The message says which."""
+
+
+def settle_results_folder(output_dir: Path, *, queued_behind_own: bool = False) -> None:
+    """Make a results folder ready to be read for a new job, or say why it
+    cannot be used.
+
+    Only one job at a time may write to a results folder, the command line
+    included, so a job is told before it starts that another has it. A job
+    of this app's own is allowed past when queued_behind_own: it will wait
+    its turn behind the one that has the folder.
+
+    A job that was stopped part-way through putting a recording's results
+    in place leaves a note of what it was doing. That change is finished
+    here, before the folder is read, so that what the user is shown is what
+    the folder really holds. Nothing else is written.
+    """
+    holder = lock_holder(output_dir)
+    if holder is not None:
+        own = holder.get("pid") == os.getpid()
+        if not (own and queued_behind_own):
+            raise ResultsFolderUnusable(describe_busy(output_dir, holder))
+        return
+    if not (output_dir / JOURNAL_FILE_NAME).is_file():
+        return
+    try:
+        with FolderLock(output_dir):
+            recover_folder(output_dir)
+    except (ResultsFolderBusy, ResultsFolderNeedsAttention) as e:
+        raise ResultsFolderUnusable(str(e))
+
+
+def _check_result_names(
+    files: List[Path], input_path: Path, export_options: List[str]
+) -> None:
+    """Reject ambiguous counts and output paths before any run."""
+    # Counts use the filename including its extension. Per-clip exports
+    # drop the extension and share one folder, even for nested inputs.
+    options = set(export_options)
+    per_clip = options - {"summary_csv", "none"}
+    seen = {}
+    for file in files:
+        key = file.stem.casefold() if per_clip else file.name
+        if key in seen:
+            raise OutputNameConflict(
+                f"{seen[key].relative_to(input_path)} and "
+                f"{file.relative_to(input_path)} would share "
+                "a result name. Rename one recording or process the files "
+                "separately in different results folders."
+            )
+        seen[key] = file
+        if key == "summary" and {"summary_csv", "detailed_csv"} <= options:
+            raise OutputNameConflict(
+                f"The detailed CSV for {file.name} would have the same name "
+                "as the summary CSV. Rename the recording or select only "
+                "one CSV format."
+            )
+
+
+def find_existing_results(
+    input_path: Path, output_dir: Path, *, export_options: Optional[List[str]] = None
+) -> ExistingResults:
+    """Look in the results folder for the job's input recordings, in one
+    walk of the input. When submitting a job, pass the export options to
+    reject ambiguous counts and output paths before any run."""
+    files = _candidate_files(input_path)
+    if export_options is not None:
+        _check_result_names(files, input_path, export_options)
+    scan = scan_folder(output_dir)
+    return ExistingResults(
+        files=files,
+        finished=[f for f in files if scan.is_finished(f.name)],
+        scan=scan,
+    )
+
+
 def has_existing_predictions(
     input_path: Path, output_dir: Path, *, export_options: Optional[List[str]] = None
 ) -> bool:
-    """Check FC markers in one walk. When submitting a job, pass the export
-    options to reject ambiguous counts and output paths before any rerun.
-    """
-    files = _candidate_files(input_path)
-    if export_options is not None:
-        # Counts use the filename including its extension. Per-clip exports
-        # drop the extension and share one folder, even for nested inputs.
-        options = set(export_options)
-        per_clip = options - {"summary_csv", "none"}
-        seen = {}
-        for file in files:
-            key = file.stem.casefold() if per_clip else file.name
-            if key in seen:
-                raise OutputNameConflict(
-                    f"{seen[key].relative_to(input_path)} and "
-                    f"{file.relative_to(input_path)} would share "
-                    "a result name. Rename one recording or process the files "
-                    "separately in different results folders."
-                )
-            seen[key] = file
-            if key == "summary" and {"summary_csv", "detailed_csv"} <= options:
-                raise OutputNameConflict(
-                    f"The detailed CSV for {file.name} would have the same name "
-                    "as the summary CSV. Rename the recording or select only "
-                    "one CSV format."
-                )
-    return any(_prediction_marker(f, output_dir).exists() for f in files)
+    """Whether any of the input recordings is already finished in the
+    results folder. See find_existing_results."""
+    return bool(
+        find_existing_results(
+            input_path, output_dir, export_options=export_options
+        ).finished
+    )
+
+
+# The settings a results folder should not mix without the user knowing:
+# (name in the job's record file, name shown to the user).
+_COMPARED_SETTINGS = ("model", "upstream_direction", "distance_offset")
+
+
+def _same_setting(setting: str, earlier: str, new: Any) -> bool:
+    if setting == "distance_offset":
+        try:
+            return abs(float(earlier) - float(new)) < 1e-9
+        except (TypeError, ValueError):
+            pass
+    return str(earlier) == str(new)
+
+
+def settings_differences(
+    found: ExistingResults, new_settings: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """The settings the folder's finished recordings were counted with
+    that differ from the new job's: one {setting, new, earlier} each, where
+    earlier lists the other values found.
+
+    Every finished recording in the folder is compared, not only those
+    among the job's inputs: the folder's totals and its summary add them
+    all up, so one counted the other way is mixed in whether or not this
+    job was pointed at it.
+
+    Only settings that are known are compared: those in the folder's
+    record file, and those a summary CSV carries. A recording an older
+    version counted has none on record, so it gives nothing to compare. A
+    model is known by its weights file's name alone: two different files
+    of one name compare equal."""
+    known = {
+        row["Source.Name"]: row
+        for row in found.scan.recording_rows([file.name for file in found.files])
+    }
+    differences = []
+    for setting in _COMPARED_SETTINGS:
+        new = new_settings.get(setting)
+        if new is None:
+            continue
+        earlier = []
+        for settings in known.values():
+            value = settings.get(setting)
+            if value in (None, "") or _same_setting(setting, value, new):
+                continue
+            if value not in earlier:
+                earlier.append(value)
+        if earlier:
+            differences.append({"setting": setting, "new": new, "earlier": earlier})
+    return differences
 
 
 def next_available_output_dir(base_dir: Path) -> Path:
@@ -199,4 +374,53 @@ def next_available_output_dir(base_dir: Path) -> Path:
     directly to the exact folder the user chose, so users find
     their output where they expect it.
     """
-    return base_dir / f"{datetime.now().astimezone():%Y%m%d_%H%M%S}"
+    return _unused(base_dir / f"{datetime.now().astimezone():%Y%m%d_%H%M%S}")
+
+
+_NEW_FOLDER_NAME = re.compile(r"^\d{8}_\d{6}(_\d+)?$")
+
+
+def _unused(folder: Path) -> Path:
+    """The folder, or the first numbered folder beside it, that is not
+    there yet."""
+    candidate, number = folder, 1
+    while candidate.exists():
+        number += 1
+        candidate = folder.with_name(f"{folder.name}_{number}")
+    return candidate
+
+
+def reserve_new_output_dir(base_dir: Path, shown: Optional[str] = None) -> Path:
+    """Make the new subfolder for a job confirmed with "new folder", and
+    return it.
+
+    shown is the folder the dialog offered. It is the one used if it is
+    still what this module would offer (a subfolder of base_dir named for a
+    time, not there yet), so that the job writes where the user was told
+    it would. Anything else sent in its place is ignored.
+
+    The folder is made here and not left to the job: of two jobs confirmed
+    in the same second, only one can make it, and the other is given the
+    next. If it cannot be made at all, the job reports that when it runs,
+    as it would have before.
+    """
+    candidates = []
+    if shown:
+        offered = Path(shown)
+        if offered.parent == base_dir and _NEW_FOLDER_NAME.match(offered.name):
+            candidates.append(offered)
+    candidates.append(next_available_output_dir(base_dir))
+    for attempt in range(100):
+        candidate = (
+            candidates[attempt]
+            if attempt < len(candidates)
+            else _unused(candidates[-1])
+        )
+        try:
+            candidate.mkdir(parents=True)
+        except FileExistsError:
+            continue
+        except OSError:
+            return candidate
+        return candidate
+    return candidates[-1]

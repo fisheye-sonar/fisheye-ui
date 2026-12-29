@@ -84,6 +84,19 @@ and `clip.ddf` can both produce `FCe_clip_ID_.txt`. Rename one recording
 or run separate jobs with different results folders. For mixed extensions,
 selecting only the summary CSV also avoids the export conflict.
 
+FishEye makes this check within one job. It does not check against what an
+earlier job left in the results folder. If `clip.aris` already has results in
+a folder and a later job processes `clip.ddf` into the same folder, FishEye
+takes the second recording for the first:
+
+- It reports `clip.ddf` as already having results, and **Process remaining
+  files** skips it.
+- **Overwrite** moves the FC, MOT and XML files of `clip.aris` to the
+  `replaced_` folder and writes those of `clip.ddf` in their place.
+
+So give two recordings that share a name different results folders, in
+separate jobs too.
+
 ## Processing failed
 
 If a job fails, FishEye shows an error message on the progress screen explaining
@@ -103,18 +116,22 @@ what happened. Common causes include:
   written, which you can download from there. If you had gone back to the
   new job form, the form reopens and the job's page cannot be reached.
   FishEye periodically saves a job's progress, so the results folder may
-  contain more recent files than the page lists. Check it, then run the job
-  again. The summary CSV may be missing because FishEye writes it at the
-  end. If you choose **Quit** instead, that page cannot be reopened later.
-  The output files stay in the results folder.
+  contain more recent files than the page lists. Run the job again and choose
+  **Process remaining files** to carry on from where it stopped (see
+  "Carrying on after a job stopped" below). The summary CSV may be missing
+  because FishEye writes it at the end. If you choose
+  **Quit** instead, that page cannot be reopened later. The output files stay
+  in the results folder.
 - **Connection lost** without a crash dialog — the job may still be running.
   Choose **Reload job** to check its status before starting another run.
 - **FishEye was closed, or your computer restarted,** while a job was
-  running. The job stops and cannot be resumed. FishEye opens on a new job
-  the next time you start it, and the stopped job's page cannot be reopened.
-  The output files written for the recordings it had finished are still in
-  the results folder. Check it before running the job again. The summary
-  CSV may be missing because FishEye writes it at the end.
+  running. The job stops. FishEye opens on a new job the next time you start
+  it, and the stopped job's page cannot be reopened. The output files written
+  for the recordings it had finished are still in the results folder. To
+  carry on, start the job again with the same input and results folder and
+  choose **Process remaining files** (see "Carrying on after a job stopped"
+  below). The summary CSV may be missing because FishEye writes it at the
+  end.
 - **No internet on first use of a model.** The first time you use a
   particular model, FishEye downloads it in the background. If there's no
   internet connection, that download fails and the job can't run. See
@@ -131,11 +148,133 @@ counts, while the rest of the batch continues normally.
 
 ## FishEye found existing results
 
-If you try to process a file or folder that already has results in the output
-folder, FishEye won't overwrite them silently. Instead, it asks you to confirm:
-choose **Rerun Anyway** to save new results into a separate, timestamped
-subfolder alongside the existing ones, or **Cancel** to leave things as they
-are.
+If some of the recordings you chose already have results in the results folder,
+FishEye asks what to do when you press **Run inference**:
+
+- **Process remaining files** processes only the recordings without results and
+  adds them to the same folder. Recordings that are already finished are left
+  exactly as they are. This is how to carry on with a job that stopped early,
+  or to add new recordings to a folder you have used before. It is not offered
+  when every recording is already finished.
+- **Save to a new folder** processes every recording again into a new subfolder
+  named with the date and time. Nothing in the original folder is touched.
+- **Overwrite** processes every recording again in the same folder. FishEye
+  asks you to type `overwrite` to confirm. As each new result is written, the
+  old one is moved to a subfolder named `replaced_` followed by the date and
+  time. Nothing is deleted. Every earlier export of a recording is moved,
+  including kinds you have not ticked this time, so the folder is left with
+  only what the new job writes for it.
+
+**Cancel** returns to the form with nothing changed.
+
+The dialog is about the job as it was when you pressed **Run inference**.
+The form behind it cannot be changed while the dialog is open. If the results
+folder turns out to be a different one by the time you answer, FishEye asks
+again instead of applying your answer to it.
+
+### Carrying on after a job stopped
+
+Start the job again with the same input and the same results folder, and
+choose **Process remaining files**. Two cases need more care:
+
+- **The stopped job was saving to a new folder.** Its results are in the
+  dated subfolder that **Save to a new folder** made, not in the folder you
+  first chose. Enter that subfolder as the results folder under Advanced
+  options. Otherwise FishEye looks at the original folder and offers to
+  start over.
+- **The stopped job was an Overwrite.** The recordings it had not reached
+  still have their earlier results, and still count as finished. **Process
+  remaining files** will not redo them, and is not offered at all when every
+  recording has a result. Choose **Overwrite** again. The recordings the
+  stopped job had already replaced are processed once more.
+
+Things to know:
+
+- A recording is finished once FishEye has counted it and written every file
+  you asked for. One whose earlier attempt failed, or was cut short, is
+  processed again.
+- The exception is a recording that already had a result when a later attempt
+  to replace it failed, for example during an **Overwrite**. Its earlier
+  result is still in the folder and still counts, so **Process remaining
+  files** skips it. Choose **Overwrite** again to redo it.
+- FishEye knows a recording by its file name. A different recording with the
+  same name as one already finished in the folder is taken for that one:
+  **Process remaining files** skips it, and **Overwrite** replaces the other
+  recording's results with its own. Give it a results folder of its own. This
+  includes two recordings whose names differ only in `.aris` and `.ddf` (see
+  "Two recordings would share a result name" above).
+- FishEye never writes over a file it cannot tell is one of its own results. A
+  MOT file is named after its recording alone, such as `clip1.txt`, so notes
+  saved under that name stop FishEye saving that recording when MOT is ticked.
+  The recording is reported as not processed and the message names the file.
+  Move or rename the file, or choose a different results folder, and run
+  **Process remaining files**.
+- **Process remaining files** does not add new file types to finished
+  recordings. If you tick an export they lack, only the remaining recordings
+  get it. Use **Overwrite** or **Save to a new folder** to redo them.
+- If any finished recording in the folder was counted with a different model,
+  upstream direction or distance offset, the dialog says so before you
+  continue with **Process remaining files**. This covers every finished
+  recording in the folder, not only the ones you selected, because the
+  folder's totals and summary add them all up. Two limits:
+  - Models are compared by file name. Two different model files with the same
+    name, such as two custom `best.pt` files, are not told apart.
+  - The warning is part of this dialog. If none of the recordings you selected
+    has results, there is no dialog and no warning, even if the folder holds
+    other recordings counted with different settings.
+- If the folder holds recordings from an earlier version of FishEye whose counts
+  cannot be recovered, FishEye says how many. They are left out of the folder's
+  totals.
+- An Echotastic file that may hold an analyst's marks is never moved or
+  replaced, whichever option you choose. FishEye says when it has kept one.
+
+## Another job is writing to this folder
+
+Only one job at a time can write to a results folder. If another FishEye job,
+on this computer or another, is using the folder, FishEye says so and does not
+start. Wait for that job to finish, or choose a different results folder.
+
+The exception is a second job started from the same FishEye window. FishEye
+runs one job at a time, so the second job is accepted and waits in the queue
+until the first has finished. What the dialog told you about finished and
+remaining recordings was true when you pressed **Run inference**. A
+**Process remaining files** job checks the folder again when it starts, and
+skips anything the first job finished in the meantime.
+
+While a job runs, the folder holds a file named `fisheye_in_use.lock`. If no
+job is running and the message still appears, delete that file and try again.
+
+## FishEye says an earlier job was interrupted while saving results
+
+FishEye puts each recording's results in place as one step, and keeps a note
+of that step in a file named `.fisheye_journal.json` until it is complete. If
+a job was stopped in the middle, the next job finishes the step before it does
+anything else. You do not need to do anything.
+
+FishEye stops and shows a message only when it cannot finish the step safely.
+There are two cases, and the message says which:
+
+- **The record could not be written.** The recording's results are in place,
+  but FishEye could not add it to `fisheye_processed_files.csv`. Close that
+  file if it is open in another program, check that the folder can be written
+  to, and start the job again. Do not delete `.fisheye_journal.json`: it holds
+  the row that is waiting to be recorded.
+- **The folder is not as the job left it.** A file the job was moving has been
+  changed, moved or replaced since. FishEye moves nothing rather than guess.
+  Nothing has been deleted: old results are in a `replaced_` subfolder and new
+  ones may be in `.fisheye_staging`.
+
+  Leave the folder exactly as it is, hidden files included.
+  `.fisheye_journal.json` and `.fisheye_staging` may hold the only copy of a
+  result, and FishEye clears `.fisheye_staging` as soon as the journal is
+  gone. Choose a different results folder for new jobs, and
+  [report it](../05-support/01-reporting-a-bug.md) with the message FishEye
+  showed.
+
+  The folder can be used again only once you have worked out which files are
+  the current results and which counts go with them. Copy the whole folder
+  first, hidden files included. Deleting `.fisheye_journal.json` is the last
+  step, not the first.
 
 ## I don't know where my results were saved
 

@@ -9,11 +9,57 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from fisheye.processed_files import (
+    JOURNAL_FILE_NAME,
+    LOCK_FILE_NAME,
+    FolderLock,
+    ProcessedFilesRecord,
+    scan_folder,
+)
 from starlette.websockets import WebSocketDisconnect
 
 from fisheye_ui.enums import JobStatus
 from fisheye_ui.job_manager import _ProgressQueue, job_manager
 from fisheye_ui.job_outputs import record_written_file
+from fisheye_ui.output_paths import ExistingResults
+
+
+def _record_row(name, status="finished", up=1, down=0, **extra):
+    """A row of a results folder's record file, as fisheye writes it."""
+    finished = status == "finished"
+    row = {
+        "Source.Name": name,
+        "status": status,
+        "absolute_up": up if finished else None,
+        "absolute_down": down if finished else None,
+        "net_count": up - down if finished else None,
+        "job_id": "earlier-job",
+        "job_started_at": "2026-12-20T09:00:00-08:00",
+        "processed_at": "2026-12-20T09:05:00-08:00",
+        "exports": "fc",
+        "note": "",
+        "model": "model.pt",
+        "upstream_direction": "left",
+        "distance_offset": 0.0,
+        "app_version": "1.1.0",
+        "error": "" if finished else "boom",
+    }
+    row.update(extra)
+    return row
+
+
+# An Echotastic file as FishEye writes one: every mark carries its operator.
+_ECHOTASTIC_FILE = (
+    "Version = 2.0\n"
+    "File Name = /data/a.aris\n"
+    "Total Number Of Marks = 1\n"
+    "Total Time = 9.998 minutes\n"
+    "Date = 06/13/2025\n"
+    "Start Time = 00:00:00\n"
+    "\n"
+    "Sample\tPing\tTime\tRange\tAmplitude\tXAngle\tYAngle\tDirection\tLength\tArea\tOperator\n"
+    "100\t10\t1.00\t5.00\t0.00\t0.00\t0.00\t1\t60.00\t0.00\t<><\n"
+)
 
 
 def _wait_for_terminal_status(client, job_id, timeout=5):
@@ -57,9 +103,9 @@ class TestCreateJob:
 
         def scan(*args, **kwargs):
             usage.record_job("alice")  # Another request took the final slot.
-            return False
+            return ExistingResults(files=[], finished=[], scan=scan_folder(tmp_path))
 
-        monkeypatch.setattr(jobs, "has_existing_predictions", scan)
+        monkeypatch.setattr(jobs, "find_existing_results", scan)
         res = client.post(
             "/jobs", json=_job_body(tmp_path), headers={"X-Fisheye-User": "alice"}
         )
@@ -102,7 +148,7 @@ class TestCreateJob:
     ):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
         input_file = tmp_path / "clip.aris"
         input_file.write_text("data")
@@ -118,7 +164,7 @@ class TestCreateJob:
     ):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
         input_dir = tmp_path / "batch"
         input_dir.mkdir()
@@ -130,7 +176,7 @@ class TestCreateJob:
     def test_explicit_output_dir_is_respected(self, client, tmp_path, monkeypatch):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
         input_file = tmp_path / "clip.aris"
         input_file.write_text("data")
@@ -154,10 +200,46 @@ class TestCreateJob:
         assert detail["suggested_output_dir"].startswith(str(tmp_path))
         assert detail["suggested_output_dir"] != str(tmp_path)
 
-    def test_confirm_rerun_writes_to_suggested_dir(self, client, tmp_path, monkeypatch):
+    def test_a_new_folder_job_writes_to_the_folder_the_dialog_showed(
+        self, client, tmp_path, monkeypatch
+    ):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
+        )
+        input_file = tmp_path / "clip.aris"
+        input_file.write_text("data")
+        (tmp_path / "FCe_clip_ID_.txt").write_text("marker")
+        # Shown a while ago: the user read the dialog before choosing.
+        shown = str(tmp_path / "20260101_080000")
+
+        res = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file, existing_results="new_folder", new_folder_dir=shown
+            ),
+        )
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == shown
+        assert Path(shown).is_dir()
+
+        # Confirmed twice (two windows): never the same folder for both.
+        again = client.post(
+            "/jobs",
+            json=_job_body(
+                input_file, existing_results="new_folder", new_folder_dir=shown
+            ),
+        )
+        assert again.status_code == 201
+        assert again.json()["output_dir"] != shown
+
+    def test_an_older_client_confirming_a_rerun_gets_a_new_folder(
+        self, client, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "fisheye.runner.run_job",
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
         input_file = tmp_path / "clip.aris"
         input_file.write_text("data")
@@ -170,10 +252,396 @@ class TestCreateJob:
         assert res.status_code == 201
         assert res.json()["output_dir"] == suggested
 
+    @pytest.fixture
+    def partly_done(self, tmp_path, monkeypatch):
+        """Three recordings and a results folder in which one is finished,
+        one failed and one was never tried. No job really runs."""
+        monkeypatch.setattr(
+            "fisheye.runner.run_job",
+            lambda config, job_id, configure_logging=True, **kwargs: None,
+        )
+        recordings = tmp_path / "recordings"
+        results = tmp_path / "results"
+        recordings.mkdir()
+        results.mkdir()
+        for name in ("a.aris", "b.aris", "c.aris"):
+            (recordings / name).write_text("data")
+        record = ProcessedFilesRecord(results)
+        record.add(_record_row("a.aris"))
+        record.add(_record_row("b.aris", status="failed"))
+        return recordings, results
+
+    def _body(self, folders, **overrides):
+        recordings, results = folders
+        platform = {"model": {"device": "cpu", "weights": "weights/model.pt"}}
+        return _job_body(
+            recordings, output_dir=str(results), platform=platform, **overrides
+        )
+
+    def test_the_409_says_what_is_finished_and_offers_three_choices(
+        self, client, partly_done
+    ):
+        res = client.post("/jobs", json=self._body(partly_done))
+
+        assert res.status_code == 409
+        detail = res.json()["detail"]
+        assert detail["existing_output_dir"] == str(partly_done[1])
+        # A recording whose earlier attempt failed is still to be done.
+        assert (detail["finished"], detail["remaining"]) == (1, 2)
+        assert detail["choices"] == ["process_remaining", "new_folder", "overwrite"]
+        assert detail["default_choice"] == "process_remaining"
+        assert detail["settings_differences"] == []
+        assert job_manager._jobs == {}
+
+    def test_the_409_says_how_many_counts_the_folders_totals_will_lack(
+        self, client, partly_done
+    ):
+        recordings, results = partly_done
+        # Counted by an older version: finished, but with no counts kept.
+        (results / "FCe_c_ID_.txt").write_text("from an older version")
+        (results / "FCe_elsewhere_ID_.txt").write_text("from an older version")
+
+        detail = client.post("/jobs", json=self._body(partly_done)).json()["detail"]
+
+        assert (detail["finished"], detail["remaining"]) == (2, 1)
+        # Every finished recording in the folder, not only this job's.
+        assert detail["folder_counts"] == {
+            "finished": 3,
+            "unknown": 2,
+            # c.aris is one of the job's: an overwrite would count it again.
+            "unknown_in_input": 1,
+        }
+
+    def test_the_409_says_how_many_echotastic_files_will_be_kept(
+        self, client, partly_done
+    ):
+        recordings, results = partly_done
+        assert client.post("/jobs", json=self._body(partly_done)).json()["detail"][
+            "protected_echotastic"
+        ] == {"count": 0, "reasons": []}
+
+        (results / "a.aris.txt").write_text(_ECHOTASTIC_FILE)
+
+        detail = client.post("/jobs", json=self._body(partly_done)).json()["detail"]
+        # Every mark in it is FishEye's, but nothing says FishEye wrote it.
+        assert detail["protected_echotastic"] == {
+            "count": 1,
+            "reasons": ["it is not on record as written by FishEye"],
+        }
+
+        (results / "a.aris.txt").write_text(_ECHOTASTIC_FILE.replace("<><", "MAH"))
+        (results / "b.aris.txt").write_text("An analyst's notes\n")
+
+        protected = client.post("/jobs", json=self._body(partly_done)).json()["detail"][
+            "protected_echotastic"
+        ]
+        assert protected["count"] == 2
+        assert protected["reasons"][0] == "it holds marks that FishEye did not make"
+        assert protected["reasons"][1].startswith(
+            "it does not read as an Echotastic file FishEye wrote"
+        )
+
+    def test_the_folder_can_be_checked_before_start(self, client, partly_done):
+        recordings, results = partly_done
+        query = {"input_path": str(recordings), "output_dir": str(results)}
+        assert client.get("/jobs/folder-check", params=query).json() == {
+            "finished": 1,
+            "unknown": 0,
+            "unknown_in_input": 0,
+            "input_finished": 1,
+        }
+
+        (results / "FCe_elsewhere_ID_.txt").write_text("from an older version")
+        assert client.get("/jobs/folder-check", params=query).json() == {
+            "finished": 2,
+            "unknown": 1,
+            "unknown_in_input": 0,
+            "input_finished": 1,
+        }
+
+    def test_checking_the_folder_writes_nothing_and_never_fails(
+        self, client, partly_done, tmp_path
+    ):
+        recordings, results = partly_done
+        (results / JOURNAL_FILE_NAME).write_text("not a journal")
+        before = sorted(p.name for p in results.iterdir())
+
+        res = client.get(
+            "/jobs/folder-check",
+            params={"input_path": str(recordings), "output_dir": str(results)},
+        )
+        assert res.status_code == 200
+        assert sorted(p.name for p in results.iterdir()) == before
+
+        empty = {
+            "finished": 0,
+            "unknown": 0,
+            "unknown_in_input": 0,
+            "input_finished": 0,
+        }
+        assert client.get("/jobs/folder-check").json() == empty
+        missing = {"input_path": str(tmp_path / "nowhere")}
+        assert client.get("/jobs/folder-check", params=missing).json() == empty
+        # With no results folder given, results sit beside the recordings.
+        beside = client.get(
+            "/jobs/folder-check", params={"input_path": str(recordings)}
+        ).json()
+        assert beside == empty
+
+    def test_a_folder_another_job_is_writing_to_is_refused_before_anything_starts(
+        self, client, partly_done
+    ):
+        recordings, results = partly_done
+        (results / LOCK_FILE_NAME).write_text(
+            json.dumps(
+                {"pid": 1, "host": "another-computer", "job_id": "x", "started": ""}
+            )
+        )
+
+        for choice in (None, "process_remaining", "overwrite", "new_folder"):
+            body = self._body(partly_done)
+            if choice:
+                body["existing_results"] = choice
+            res = client.post("/jobs", json=body)
+            # Not 409, which would open the dialog.
+            assert res.status_code == 423
+            assert "Another FishEye job is writing to" in res.json()["detail"]
+            assert "another-computer" in res.json()["detail"]
+        assert job_manager._jobs == {}
+
+    def test_a_folder_this_apps_own_job_has_is_queued_for(self, client, partly_done):
+        """Jobs run one at a time, so a second job for the folder waits."""
+        recordings, results = partly_done
+        with FolderLock(results, "running-job"):
+            res = client.post(
+                "/jobs", json=self._body(partly_done, existing_results="overwrite")
+            )
+        assert res.status_code == 201
+
+    def test_an_interrupted_change_is_finished_before_the_folder_is_read(
+        self, client, partly_done
+    ):
+        """A job stopped while putting c.aris's results in place: the files
+        were moved but its row was not yet added."""
+        recordings, results = partly_done
+        (results / "FCe_c_ID_.txt").write_text("new")
+        journal = {
+            "version": 2,
+            "recording": "c.aris",
+            "job_id": "stopped-job",
+            "moves_out": [],
+            "moves_in": [],
+            # Every move had been made when the job was stopped: the
+            # journal says so, and only the row is left to add.
+            "moved": True,
+            "row": {
+                k: ("" if v is None else v)
+                for k, v in _record_row("c.aris", up=6, job_id="stopped-job").items()
+            },
+        }
+        (results / JOURNAL_FILE_NAME).write_text(json.dumps(journal))
+
+        detail = client.post("/jobs", json=self._body(partly_done)).json()["detail"]
+
+        assert (detail["finished"], detail["remaining"]) == (2, 1)
+        assert detail["folder_counts"]["unknown"] == 0
+        assert not (results / JOURNAL_FILE_NAME).exists()
+        assert not (results / LOCK_FILE_NAME).exists()
+        row = scan_folder(results).finished_rows["c.aris"]
+        assert (row["job_id"], row["net_count"]) == ("stopped-job", "6")
+
+    def test_a_change_that_cannot_be_finished_is_explained(self, client, partly_done):
+        recordings, results = partly_done
+        (results / JOURNAL_FILE_NAME).write_text("not a journal")
+
+        res = client.post("/jobs", json=self._body(partly_done))
+
+        assert res.status_code == 423
+        assert "was interrupted while it was saving results" in res.json()["detail"]
+        assert (results / JOURNAL_FILE_NAME).exists()
+        assert job_manager._jobs == {}
+
+    def test_process_remaining_is_not_offered_when_nothing_remains(
+        self, client, partly_done
+    ):
+        record = ProcessedFilesRecord(partly_done[1])
+        record.add(_record_row("b.aris"))
+        record.add(_record_row("c.aris"))
+
+        detail = client.post("/jobs", json=self._body(partly_done)).json()["detail"]
+
+        assert (detail["finished"], detail["remaining"]) == (3, 0)
+        assert detail["choices"] == ["new_folder", "overwrite"]
+        assert detail["default_choice"] == "new_folder"
+
+        res = client.post(
+            "/jobs", json=self._body(partly_done, existing_results="process_remaining")
+        )
+        assert res.status_code == 400
+        assert "nothing left to process" in res.json()["detail"]
+
+    def test_the_409_names_settings_that_differ_from_the_earlier_run(
+        self, client, partly_done
+    ):
+        body = self._body(partly_done, upstream_direction="right", distance_offset=1.5)
+        body["platform"]["model"]["weights"] = "C:/models/other.pt"
+
+        detail = client.post("/jobs", json=body).json()["detail"]
+
+        assert detail["settings_differences"] == [
+            {"setting": "model", "new": "other.pt", "earlier": ["model.pt"]},
+            {"setting": "upstream_direction", "new": "right", "earlier": ["left"]},
+            {"setting": "distance_offset", "new": 1.5, "earlier": ["0.0"]},
+        ]
+
+    def test_process_remaining_keeps_the_folder_and_tells_the_engine_to_skip(
+        self, client, partly_done
+    ):
+        res = client.post(
+            "/jobs", json=self._body(partly_done, existing_results="process_remaining")
+        )
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == str(partly_done[1])
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["existing_results"] == "skip"
+        assert config["existing_results_choice"] == "process_remaining"
+        assert "confirm_rerun" not in config
+
+    def test_new_folder_processes_into_the_suggested_folder(self, client, partly_done):
+        suggested = client.post("/jobs", json=self._body(partly_done)).json()["detail"][
+            "suggested_output_dir"
+        ]
+
+        res = client.post(
+            "/jobs", json=self._body(partly_done, existing_results="new_folder")
+        )
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == suggested
+        assert Path(suggested).parent == partly_done[1]
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["existing_results"] == "skip"
+        assert config["existing_results_choice"] == "new_folder"
+
+    def test_overwrite_keeps_the_folder_and_tells_the_engine_to_overwrite(
+        self, client, partly_done
+    ):
+        res = client.post(
+            "/jobs", json=self._body(partly_done, existing_results="overwrite")
+        )
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == str(partly_done[1])
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["existing_results"] == "overwrite"
+        assert config["existing_results_choice"] == "overwrite"
+
+    @pytest.mark.parametrize("choice", ["process_remaining", "overwrite"])
+    def test_a_choice_means_nothing_where_no_recording_is_finished(
+        self, client, partly_done, choice
+    ):
+        """The folder may have changed between the question and the answer."""
+        recordings, results = partly_done
+        (results / "fisheye_processed_files.csv").unlink()
+
+        res = client.post(
+            "/jobs", json=self._body(partly_done, existing_results=choice)
+        )
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == str(results)
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["existing_results"] == "skip"
+        assert config["existing_results_choice"] is None
+
+    def test_a_new_folder_is_still_used_where_no_recording_is_finished_any_more(
+        self, client, partly_done
+    ):
+        """The user was told nothing in the folder would be touched."""
+        recordings, results = partly_done
+        suggested = client.post("/jobs", json=self._body(partly_done)).json()["detail"][
+            "suggested_output_dir"
+        ]
+        (results / "fisheye_processed_files.csv").unlink()
+
+        res = client.post(
+            "/jobs",
+            json=self._body(
+                partly_done, existing_results="new_folder", new_folder_dir=suggested
+            ),
+        )
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == suggested
+        assert Path(suggested).parent == results
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["existing_results_choice"] == "new_folder"
+
+    def test_an_older_clients_confirmation_writes_to_the_folder_when_it_is_clear(
+        self, client, partly_done
+    ):
+        """As it always did: for it a new folder was only made when there
+        were results to keep apart."""
+        recordings, results = partly_done
+        (results / "fisheye_processed_files.csv").unlink()
+
+        res = client.post("/jobs", json=self._body(partly_done, confirm_rerun=True))
+
+        assert res.status_code == 201
+        assert res.json()["output_dir"] == str(results)
+
+    @pytest.mark.parametrize("choice", ["process_remaining", "new_folder", "overwrite"])
+    def test_a_choice_made_about_another_folder_is_asked_again(
+        self, client, partly_done, tmp_path, choice
+    ):
+        """The dialog described one folder. The job would write to another
+        that also holds results: the answer is not carried over to it."""
+        recordings, results = partly_done
+        described = tmp_path / "described"
+        described.mkdir()
+
+        res = client.post(
+            "/jobs",
+            json=self._body(
+                partly_done,
+                existing_results=choice,
+                confirmed_output_dir=str(described),
+            ),
+        )
+
+        assert res.status_code == 409
+        assert res.json()["detail"]["existing_output_dir"] == str(results)
+        assert not any(p.name.startswith("2") for p in results.iterdir())
+
+    def test_a_choice_made_about_this_folder_is_kept(self, client, partly_done):
+        recordings, results = partly_done
+
+        res = client.post(
+            "/jobs",
+            json=self._body(
+                partly_done,
+                existing_results="overwrite",
+                # However the folder was written: the same folder.
+                confirmed_output_dir=str(results / ".." / results.name),
+            ),
+        )
+
+        assert res.status_code == 201
+        config = job_manager.get_job(res.json()["id"]).config
+        assert config["existing_results"] == "overwrite"
+        assert "confirmed_output_dir" not in config
+
+    def test_an_unknown_choice_is_rejected(self, client, partly_done):
+        res = client.post(
+            "/jobs", json=self._body(partly_done, existing_results="delete")
+        )
+        assert res.status_code == 422
+
     def test_quoted_paths_are_unquoted(self, client, tmp_path, monkeypatch):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
         input_file = tmp_path / "clip.aris"
         input_file.write_text("data")
@@ -196,7 +664,7 @@ class TestCreateJob:
     def _stub_run_job(self, monkeypatch):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
 
     def test_custom_weights_that_do_not_exist_are_rejected(
@@ -410,7 +878,7 @@ class TestCreateJob:
     ):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: None,
+            lambda config, job_id, configure_logging=True, **kwargs: None,
         )
         input_file = tmp_path / "clip.aris"
         input_file.write_text("data")
@@ -1166,6 +1634,10 @@ def _summary(**changes):
         "files_total": 0,
         "files_complete": 0,
         "files_skipped": 0,
+        "folder_finished": 0,
+        "folder_unknown_counts": 0,
+        "echotastic_kept": 0,
+        "record_waiting": False,
         "job_finished": False,
         "file_failures": [],
         "export_failures": [],

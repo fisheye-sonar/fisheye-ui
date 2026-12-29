@@ -529,7 +529,7 @@ class TestOptOutClearsOutbox:
 
 class TestJobEnqueuesReport:
     def _run(self, tmp_path, monkeypatch):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             # three fish upstream, one downstream, in the one file
             return [
                 [

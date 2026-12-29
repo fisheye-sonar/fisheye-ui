@@ -13,6 +13,9 @@ const FIELD_LABELS = {
   platform: 'Platform configuration',
   weights_source: 'Model choice',
   confirm_rerun: 'Rerun confirmation',
+  existing_results: 'Choice for existing results',
+  new_folder_dir: 'New results folder',
+  confirmed_output_dir: 'Results folder the choice was made about',
   filename: 'File name',
 }
 

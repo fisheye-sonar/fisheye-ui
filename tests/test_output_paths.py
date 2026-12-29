@@ -2,13 +2,17 @@ from pathlib import Path
 
 import pytest
 from fisheye.common.file_system import _should_ignore_path, get_valid_files
+from fisheye.processed_files import ProcessedFilesRecord
 
 from fisheye_ui import output_paths
 from fisheye_ui.output_paths import (
     _engine_ignores,
     discover_inputs,
+    find_existing_results,
     has_existing_predictions,
     next_available_output_dir,
+    reserve_new_output_dir,
+    settings_differences,
 )
 
 
@@ -65,6 +69,71 @@ class TestNextAvailableOutputDir:
         assert result.parent == tmp_path
         assert result != tmp_path
         assert isinstance(result, Path)
+
+    def test_never_a_folder_that_is_already_there(self, tmp_path):
+        first = next_available_output_dir(tmp_path)
+        first.mkdir()
+
+        second = next_available_output_dir(tmp_path)
+
+        assert second != first and not second.exists()
+        assert second.parent == tmp_path
+
+
+class TestReserveNewOutputDir:
+    def test_the_folder_the_user_was_shown_is_the_one_used(self, tmp_path):
+        shown = tmp_path / "20261227_090000"
+
+        reserved = reserve_new_output_dir(tmp_path, str(shown))
+
+        # Whatever the time is by now.
+        assert reserved == shown
+        assert reserved.is_dir()
+
+    def test_two_jobs_are_never_given_the_same_folder(self, tmp_path):
+        shown = str(tmp_path / "20261227_090000")
+
+        first = reserve_new_output_dir(tmp_path, shown)
+        second = reserve_new_output_dir(tmp_path, shown)
+        third = reserve_new_output_dir(tmp_path)
+        fourth = reserve_new_output_dir(tmp_path)
+
+        assert len({first, second, third, fourth}) == 4
+        assert all(folder.parent == tmp_path for folder in (second, third, fourth))
+
+    @pytest.mark.parametrize(
+        "shown",
+        [
+            "elsewhere/20261227_090000",
+            "results/my results",
+            "results/20261227_090000/deeper",
+            "results/../20261227_090000",
+        ],
+    )
+    def test_any_other_folder_sent_in_its_place_is_ignored(self, tmp_path, shown):
+        """Only a folder this app would itself have offered is taken from
+        the request: a subfolder of the results folder, named for a time."""
+        base = tmp_path / "results"
+        base.mkdir()
+
+        reserved = reserve_new_output_dir(base, str(tmp_path / shown))
+
+        assert reserved.parent == base
+        assert reserved != tmp_path / shown
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["results"]
+        assert sorted(p.name for p in base.iterdir()) == [reserved.name]
+
+    def test_a_folder_that_cannot_be_made_is_left_to_the_job_to_report(
+        self, tmp_path, monkeypatch
+    ):
+        def cannot(self, *args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(Path, "mkdir", cannot)
+
+        reserved = reserve_new_output_dir(tmp_path, str(tmp_path / "20261227_090000"))
+
+        assert reserved == tmp_path / "20261227_090000"
 
 
 class TestDiscoverInputs:
@@ -341,18 +410,178 @@ class TestInputFolderInsideAnIgnoredFolder:
         assert found.ignored_folder is None
 
 
-class TestPredictionMarkerIsShared:
-    def test_uses_the_same_marker_as_discovery(self, tmp_path, monkeypatch):
-        """One naming rule for "already processed", not two copies of it."""
+def _record_row(name, status="finished", **extra):
+    row = {
+        "Source.Name": name,
+        "status": status,
+        "absolute_up": 1,
+        "absolute_down": 0,
+        "net_count": 1,
+        "job_id": "earlier-job",
+        "model": "model.pt",
+        "upstream_direction": "left",
+        "distance_offset": 0.0,
+    }
+    row.update(extra)
+    return row
+
+
+OLD_SUMMARY = (
+    "Source.Name,file_index,absolute_up,absolute_down,net_count,app_version\n"
+    "{name},0,2,1,1,1.0.1\n"
+)
+
+
+class TestFinishedRuleIsTheEngines:
+    """One rule for "already finished", the engine's own, not a copy."""
+
+    @pytest.fixture
+    def folders(self, tmp_path):
+        recordings = tmp_path / "recordings"
+        out = tmp_path / "out"
+        recordings.mkdir()
+        out.mkdir()
+        (recordings / "clip.aris").write_text("data")
+        return recordings, out
+
+    def _all_agree_it_is_finished(self, recordings, out):
+        assert has_existing_predictions(recordings, out) is True
+        assert discover_inputs(recordings, out).remaining == []
+        assert get_valid_files(recordings, out) == []
+
+    def test_nothing_is_finished_in_an_empty_folder(self, folders):
+        recordings, out = folders
+        assert has_existing_predictions(recordings, out) is False
+        assert discover_inputs(recordings, out).remaining == [recordings / "clip.aris"]
+        assert get_valid_files(recordings, out) == [recordings / "clip.aris"]
+
+    def test_a_finished_row_in_the_record_file(self, folders):
+        recordings, out = folders
+        ProcessedFilesRecord(out).add(_record_row("clip.aris"))
+        self._all_agree_it_is_finished(recordings, out)
+
+    def test_an_fc_file(self, folders):
+        recordings, out = folders
+        (out / "FCe_clip_ID_.txt").write_text("marker")
+        self._all_agree_it_is_finished(recordings, out)
+
+    def test_a_row_in_an_earlier_summary(self, folders):
+        recordings, out = folders
+        (out / "2026-10-01_job-0_summary.csv").write_text(
+            OLD_SUMMARY.format(name="clip.aris")
+        )
+        self._all_agree_it_is_finished(recordings, out)
+
+    def test_a_failed_attempt_is_not_finished(self, folders):
+        recordings, out = folders
+        ProcessedFilesRecord(out).add(_record_row("clip.aris", status="failed"))
+        assert has_existing_predictions(recordings, out) is False
+        assert get_valid_files(recordings, out) == [recordings / "clip.aris"]
+
+
+class TestFindExistingResults:
+    def test_sorts_the_input_into_finished_and_remaining(self, tmp_path):
+        recordings = tmp_path / "recordings"
+        out = tmp_path / "out"
+        recordings.mkdir()
+        out.mkdir()
+        for name in ("a.aris", "b.aris", "c.ddf"):
+            (recordings / name).write_text("data")
+        ProcessedFilesRecord(out).add(_record_row("a.aris"))
+        (out / "FCe_c_ID_.txt").write_text("marker")
+
+        found = find_existing_results(recordings, out)
+
+        assert sorted(f.name for f in found.files) == ["a.aris", "b.aris", "c.ddf"]
+        assert sorted(f.name for f in found.finished) == ["a.aris", "c.ddf"]
+        assert [f.name for f in found.remaining] == ["b.aris"]
+
+    def test_a_results_folder_that_does_not_exist_yet_has_nothing_finished(
+        self, tmp_path
+    ):
         (tmp_path / "clip.aris").write_text("data")
+        found = find_existing_results(tmp_path, tmp_path / "not-made-yet")
+        assert found.finished == []
+        assert [f.name for f in found.remaining] == ["clip.aris"]
+
+
+class TestSettingsDifferences:
+    NEW = {"model": "model.pt", "upstream_direction": "left", "distance_offset": 0.0}
+
+    def _found(self, tmp_path, *rows):
         out = tmp_path / "out"
         out.mkdir()
-        (out / "marker-for-clip").write_text("marker")
-        monkeypatch.setattr(
-            output_paths,
-            "_prediction_marker",
-            lambda file, output_dir: output_dir / f"marker-for-{file.stem}",
-        )
+        record = ProcessedFilesRecord(out)
+        for row in rows:
+            (tmp_path / row["Source.Name"]).write_text("data")
+            record.add(row)
+        return find_existing_results(tmp_path, out)
 
-        assert has_existing_predictions(tmp_path, out) is True
-        assert discover_inputs(tmp_path, out).remaining == []
+    def test_nothing_when_the_settings_are_the_same(self, tmp_path):
+        found = self._found(tmp_path, _record_row("a.aris"))
+        assert settings_differences(found, self.NEW) == []
+
+    def test_a_distance_offset_is_compared_as_a_number(self, tmp_path):
+        found = self._found(tmp_path, _record_row("a.aris", distance_offset="0"))
+        assert settings_differences(found, self.NEW) == []
+
+    def test_each_setting_that_differs_is_named_with_the_values_found(self, tmp_path):
+        found = self._found(
+            tmp_path,
+            _record_row("a.aris", model="old.pt", upstream_direction="right"),
+            _record_row("b.aris", model="older.pt"),
+            _record_row("c.aris", model="old.pt"),
+        )
+        assert settings_differences(found, self.NEW) == [
+            {"setting": "model", "new": "model.pt", "earlier": ["old.pt", "older.pt"]},
+            {"setting": "upstream_direction", "new": "left", "earlier": ["right"]},
+        ]
+
+    def test_a_folder_from_an_older_version_has_nothing_to_compare(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "a.aris").write_text("data")
+        (out / "FCe_a_ID_.txt").write_text("marker")
+        found = find_existing_results(tmp_path, out)
+        assert found.finished
+        assert settings_differences(found, self.NEW) == []
+
+    def test_settings_kept_in_a_summary_are_compared_too(self, tmp_path):
+        """A folder whose record file was deleted: its summary CSV still
+        says what each recording was counted with."""
+        out = tmp_path / "out"
+        out.mkdir()
+        (tmp_path / "a.aris").write_text("data")
+        (out / "2026-12-20_earlier-job_summary.csv").write_text(
+            "Source.Name,file_index,absolute_up,absolute_down,net_count,app_version,"
+            "job_id,job_started_at,processed_at,exports,model,upstream_direction,"
+            "distance_offset,note\n"
+            "a.aris,0,2,1,1,1.1.0,earlier-job,2026-12-20T09:00:00-08:00,"
+            "2026-12-20T09:05:00-08:00,fc,old.pt,left,0.0,\n"
+        )
+        found = find_existing_results(tmp_path, out)
+        assert found.finished
+        assert settings_differences(found, self.NEW) == [
+            {"setting": "model", "new": "model.pt", "earlier": ["old.pt"]}
+        ]
+
+    def test_a_finished_recording_that_is_not_in_the_job_is_compared_too(
+        self, tmp_path
+    ):
+        """It is in the folder's totals and its summary all the same."""
+        found = self._found(tmp_path, _record_row("a.aris"))
+        ProcessedFilesRecord(tmp_path / "out").add(
+            _record_row("elsewhere.aris", upstream_direction="right")
+        )
+        found = find_existing_results(tmp_path, tmp_path / "out")
+        assert settings_differences(found, self.NEW) == [
+            {"setting": "upstream_direction", "new": "left", "earlier": ["right"]}
+        ]
+
+    def test_a_failed_attempt_is_not_compared(self, tmp_path):
+        found = self._found(
+            tmp_path,
+            _record_row("a.aris"),
+            _record_row("b.aris", status="failed", model="old.pt"),
+        )
+        assert settings_differences(found, self.NEW) == []

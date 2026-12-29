@@ -87,6 +87,13 @@ _EXPORT_SAVED_EVENTS: Dict[str, str] = {
     "exported_xml": "xml",
 }
 
+# Files fisheye writes that are the job's own but are not one of the export
+# options: the predictions file kept with a recording's FC or Echotastic
+# file. Offered among the job's downloads, but not counted as an export.
+_OTHER_WRITTEN_EVENTS: Dict[str, str] = {
+    "exported_predictions": "predictions",
+}
+
 
 def _raise_in_thread(tid: int, exc_type: type) -> None:
     """Inject an exception into a running thread at its next Python bytecode."""
@@ -245,8 +252,20 @@ class _ProgressQueue(_queue.Queue):
         self._revision = 0
         self._files_total = 0
         self._files_complete = 0
+        self._failures_named = 0
         self._files_skipped = 0
         self._job_finished = False
+        # Finished recordings already in the results folder when the job
+        # started, and how many of them have no counts on record.
+        self._folder_finished = 0
+        self._folder_unknown_counts = 0
+        # Recordings whose Echotastic file was left where it was, because
+        # it may hold an analyst's marks. Names, as a retry reports the
+        # same file again.
+        self._echotastic_kept = set()
+        # The results folder's record file could not be added to (open in
+        # another program): its rows are waiting to be written.
+        self._record_waiting = False
         self._published = self._build_summary()
 
     def put(
@@ -342,14 +361,21 @@ class _ProgressQueue(_queue.Queue):
 
     def _summary_state(self) -> tuple:
         """Changes whenever the summary's content does. The two lists are
-        only ever added to, so their lengths stand for their content."""
+        added to, so their lengths stand for their content, but for a
+        failure's file name, which can follow it."""
         return (
             self._files_total,
             self._files_complete,
             self._files_skipped,
             self._job_finished,
+            self._folder_finished,
+            self._folder_unknown_counts,
+            len(self._echotastic_kept),
+            self._record_waiting,
             len(self._file_failures or ()),
             len(self._export_failures or ()),
+            # A failure can be given its file's name after it is listed.
+            self._failures_named,
         )
 
     def summary(self, *, since: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -380,6 +406,16 @@ class _ProgressQueue(_queue.Queue):
             "files_complete": self._files_complete,
             # Left out because their results already exist.
             "files_skipped": self._files_skipped,
+            # What the results folder already held: finished recordings,
+            # and those of them whose counts are not known, which the
+            # folder's totals leave out.
+            "folder_finished": self._folder_finished,
+            "folder_unknown_counts": self._folder_unknown_counts,
+            # Echotastic files that may hold an analyst's marks, kept.
+            "echotastic_kept": len(self._echotastic_kept),
+            # Rows for fisheye_processed_files.csv are waiting to be
+            # written, because the file could not be added to.
+            "record_waiting": self._record_waiting,
             # fisheye reported the run over: every file was attempted.
             "job_finished": self._job_finished,
             # Entries are append-only. Freeze the list lengths here.
@@ -398,6 +434,23 @@ class _ProgressQueue(_queue.Queue):
             self._files_complete += 1
         elif event == "FC_txt_exists_already":
             self._files_skipped += 1
+        elif event == "folder_counts_unknown":
+            try:
+                # One report per results folder: a job whose results sit
+                # beside recordings in several folders gives several.
+                self._folder_finished += int(item.get("finished") or 0)
+                self._folder_unknown_counts += int(item.get("unknown") or 0)
+            except (TypeError, ValueError):
+                pass
+        elif event == "echotastic_file_kept":
+            self._echotastic_kept.add(str(item.get("file")))
+        elif event in (
+            "processed_files_record_not_written",
+            "processed_files_record_incomplete",
+        ):
+            self._record_waiting = True
+        elif event == "processed_files_record_written":
+            self._record_waiting = False
         elif event == "job_finished":
             self._job_finished = True
 
@@ -431,6 +484,15 @@ class _ProgressQueue(_queue.Queue):
                 )
             # A written file changes the job's record but not its summary.
             self._unsaved = True
+        elif event in _OTHER_WRITTEN_EVENTS:
+            if self._output_files is not None:
+                _add_output_file(
+                    self._output_files,
+                    record_written_file(
+                        item.get("output_dir"), _OTHER_WRITTEN_EVENTS[event]
+                    ),
+                )
+            self._unsaved = True
         elif event == "export_failed" and self._export_failures is not None:
             export_type = item.get("export_type")
             export_type = str(getattr(export_type, "value", export_type) or "unknown")
@@ -445,7 +507,9 @@ class _ProgressQueue(_queue.Queue):
     def _record_file_failure(self, item: Dict) -> None:
         """Note the reason when a file gives up after its retries (fisheye's
         safe_execution_failed, from the retry wrapper around each file).
-        The file is named only when it could not be read."""
+        That event names the file only when it could not be read or was not
+        tried. For any other failure the engine names it in the event that
+        follows (recording_failed); an older engine does not."""
         event = item.get("event")
         if event == "initialized_dataloader":
             # Kept only to label a failed export (_record_export_outcome):
@@ -469,6 +533,10 @@ class _ProgressQueue(_queue.Queue):
                 failed_file = _base_name(error[len(_COULD_NOT_LOAD) :])
                 if self._load_error and self._load_error[0] == failed_file:
                     cause = self._load_error[1]
+            elif item.get("file"):
+                # A file that was not tried at all, because its results
+                # could not have been saved: the engine names that one too.
+                failed_file = _base_name(item.get("file"))
             if self._file_failures is not None:
                 self._file_failures.append(
                     {
@@ -480,6 +548,13 @@ class _ProgressQueue(_queue.Queue):
                 )
             self._current_file = None
             self._load_error = None
+        elif event == "recording_failed" and item.get("file"):
+            # Straight after the failure it is about, on the same thread.
+            failures = self._file_failures
+            if failures and failures[-1].get("file") is None:
+                # A new record, not a change to the one a reader may hold.
+                failures[-1] = {**failures[-1], "file": _base_name(item.get("file"))}
+                self._failures_named += 1
 
 
 def _add_output_file(output_files: List[Dict], record: Optional[Dict]) -> None:
@@ -548,6 +623,13 @@ class Job:
     # must not be confused: None is a record from before this list existed,
     # an empty list is a job that wrote nothing.
     output_files: Optional[List[Dict]] = field(default=None, repr=False)
+    # Every finished recording in the results folder as it stood when the
+    # job ended, this job's and earlier ones': one row each, as fisheye's
+    # summary CSV lists them (fisheye.processed_files.RECORDING_COLUMNS).
+    # Kept so the job's Results page shows the same rows and totals however
+    # the folder is changed afterwards. None for a job that never had the
+    # folder to itself, one still running, or a record from before this.
+    folder_snapshot: Optional[List[Dict]] = field(default=None, repr=False)
     _thread_id: Optional[int] = field(default=None, repr=False)
     # Saves during the run that have failed in a row (see _persist). Only
     # the first of a run is logged, and the number when one works again.
@@ -724,6 +806,7 @@ class JobManager:
                 list(job.output_files) if job.output_files is not None else None
             ),
             "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+            "folder_snapshot": job.folder_snapshot,
         }
         path = self._record_path(job.id)
         tmp_path = path.with_suffix(".json.tmp")
@@ -758,6 +841,7 @@ class JobManager:
                     # Not "or []": a record with no list is an older one,
                     # which downloads treat differently from an empty list.
                     output_files=record.get("output_files"),
+                    folder_snapshot=record.get("folder_snapshot"),
                     finished_at=(
                         datetime.fromisoformat(record["finished_at"])
                         if record.get("finished_at")
@@ -925,7 +1009,10 @@ class JobManager:
                             )
                         pq_var.set(job.progress_queue)
                         results = run_job(
-                            job.config, job_id=job.id, configure_logging=True
+                            job.config,
+                            job_id=job.id,
+                            configure_logging=True,
+                            on_folder_snapshot=lambda rows: _keep_snapshot(job, rows),
                         )
                     finally:
                         # However the engine ended, the next save is the
@@ -933,9 +1020,14 @@ class JobManager:
                         if isinstance(job.progress_queue, _ProgressQueue):
                             job.progress_queue.stop_saving()
                 except (SystemExit, KeyboardInterrupt):
-                    return  # cancelled via _raise_in_thread
+                    # Cancelled via _raise_in_thread. The record was saved
+                    # when Cancel was pressed, before the engine had let go
+                    # of the folder and said what it holds.
+                    if job.folder_snapshot is not None:
+                        self._persist(job)
+                    return
                 except Exception as e:
-                    self._fail_job(job, e)
+                    self._fail_job(job, e, _describe_folder_error(e))
                     return
 
                 if job.status == JobStatus.CANCELLED:
@@ -974,6 +1066,22 @@ class JobManager:
         finally:
             _cleanup_upload_input(job)
             _enqueue_telemetry(job)
+
+
+def _keep_snapshot(job: Job, rows: List[Dict]) -> None:
+    """Keep what the results folder held as the job ended (see
+    Job.folder_snapshot). fisheye calls this once, on the job's thread."""
+    job.folder_snapshot = rows
+
+
+def _describe_folder_error(exc: BaseException) -> Optional[str]:
+    """The message for a job that could not have its results folder: one
+    another job is writing to, or one an interrupted job left in a state
+    FishEye cannot put right by itself. fisheye words both for the user, so
+    they are shown as they are. None for any other error."""
+    if type(exc).__name__ in ("ResultsFolderBusy", "ResultsFolderNeedsAttention"):
+        return str(exc)
+    return None
 
 
 def _note_failed_save(job: Job, exc: BaseException) -> None:
@@ -1206,8 +1314,8 @@ def explain_nothing_processed(
         return (
             f"Nothing was processed. {subject} in {where}, so FishEye skipped "
             f"{'it' if count == 1 else 'them'}. To process "
-            f"{'it' if count == 1 else 'them'} again, choose a different "
-            "results folder.",
+            f"{'it' if count == 1 else 'them'} again, start the job again and "
+            "choose to save to a new folder or to overwrite.",
             "AllFilesSkipped",
         )
 

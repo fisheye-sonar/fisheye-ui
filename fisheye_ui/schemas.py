@@ -27,8 +27,29 @@ class JobCreateRequest(BaseModel):
     # routes/jobs.py's create_job. Left out by older clients, whose weights
     # are passed through unchecked as before.
     weights_source: Optional[Literal["catalog", "custom"]] = None
-    # Set once the user has confirmed they want to rerun over a location that
-    # already has predictions - see routes/jobs.py's create_job.
+    # What to do when some of the input recordings are already finished in
+    # the results folder. Left out on the first attempt: the server then
+    # answers 409 with what it found, and the client asks the user and
+    # sends the job again with their choice - see routes/jobs.py's
+    # create_job.
+    #   process_remaining  leave finished recordings alone, process the rest
+    #   new_folder         process everything into a new dated subfolder
+    #   overwrite          process everything again; the old results are
+    #                      moved to a replaced_... subfolder
+    existing_results: Optional[
+        Literal["process_remaining", "new_folder", "overwrite"]
+    ] = None
+    # With existing_results="new_folder": the new subfolder the server
+    # offered in its 409 answer, sent back so that the job writes to the
+    # folder the user was shown and not to one named a few seconds later.
+    new_folder_dir: Optional[str] = None
+    # With existing_results: the results folder the dialog described
+    # (existing_output_dir in the 409 answer). A choice made about one
+    # folder is not applied to another: if the job would now write
+    # somewhere else, the server asks again.
+    confirmed_output_dir: Optional[str] = None
+    # How older clients confirmed a rerun, when a new folder was the only
+    # choice. Read as existing_results="new_folder".
     confirm_rerun: bool = False
 
     @field_validator("input_path")
@@ -82,6 +103,74 @@ class JobCreatedResponse(BaseModel):
 
     id: str
     output_dir: str
+
+
+class FolderCheckResponse(BaseModel):
+    """What a results folder already holds, read before a job is started:
+    every finished recording in it, how many of them have no counts on
+    record, how many of those are among the input recordings, and how many
+    input recordings are finished (none means Start asks nothing)."""
+
+    finished: int = 0
+    unknown: int = 0
+    unknown_in_input: int = 0
+    input_finished: int = 0
+
+
+class RecordingTotals(BaseModel):
+    """Counts added up over some recordings."""
+
+    recordings: int = 0
+    absolute_up: int = 0
+    absolute_down: int = 0
+    net_count: int = 0
+    # Recordings left out of the sums because their counts are not known.
+    unknown_counts: int = 0
+
+
+class FolderRecording(BaseModel):
+    """One finished recording in a results folder."""
+
+    name: str
+    absolute_up: Optional[int] = None
+    absolute_down: Optional[int] = None
+    net_count: Optional[int] = None
+    job_id: str = ""
+    job_started_at: str = ""
+    processed_at: str = ""
+    # The kinds of result file written for it ("fc", "mot", ...).
+    exports: List[str] = []
+    note: str = ""
+    # An Echotastic file that may hold an analyst's marks was left where it
+    # was when this recording was counted. The note says why.
+    echotastic_kept: bool = False
+    # Counted by the job being looked at, not by another run.
+    this_job: bool = False
+
+
+class FolderRun(BaseModel):
+    """The recordings in a results folder that one job counted."""
+
+    job_id: str = ""
+    job_started_at: str = ""
+    recordings: int = 0
+    exports: List[str] = []
+    # How many of its recordings had an Echotastic file kept.
+    echotastic_kept: int = 0
+    this_job: bool = False
+
+
+class FolderResultsResponse(BaseModel):
+    """Every finished recording in a job's results folder: those the job
+    counted and those other runs did. See folder_results.folder_results."""
+
+    recordings: List[FolderRecording] = []
+    runs: List[FolderRun] = []
+    this_job: RecordingTotals = RecordingTotals()
+    folder: RecordingTotals = RecordingTotals()
+    # Whether the folder's contents were kept when the job ended. Without
+    # them only the job's own recordings are listed.
+    snapshot: bool = False
 
 
 class OutputFile(BaseModel):

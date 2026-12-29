@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from fisheye.processed_files import ResultsFolderBusy, ResultsFolderNeedsAttention
 
 from fisheye_ui import job_manager as job_manager_module
 from fisheye_ui.enums import JobStatus
@@ -197,7 +198,7 @@ class TestCreateJob:
     def test_successful_run_populates_results(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: _SAMPLE_RESULTS,
+            lambda config, job_id, configure_logging=True, **kwargs: _SAMPLE_RESULTS,
         )
 
         manager = JobManager()
@@ -220,7 +221,7 @@ class TestCreateJob:
         summary file, and the job was marked failed for that alone."""
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: _SAMPLE_RESULTS,
+            lambda config, job_id, configure_logging=True, **kwargs: _SAMPLE_RESULTS,
         )
 
         manager = JobManager()
@@ -245,7 +246,7 @@ class TestCreateJob:
     def test_a_stray_summary_csv_does_not_make_a_job_succeed(
         self, tmp_path, monkeypatch
     ):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             out = Path(config["output_dir"]) / f"clip_{job_id}_summary.csv"
             out.write_text("absolute_up,absolute_down,net_count\n3,1,2\n")
             return []
@@ -265,7 +266,7 @@ class TestCreateJob:
     def test_nothing_processed_marks_job_failed(self, tmp_path, monkeypatch, returned):
         monkeypatch.setattr(
             "fisheye.runner.run_job",
-            lambda config, job_id, configure_logging=True: returned,
+            lambda config, job_id, configure_logging=True, **kwargs: returned,
         )
 
         manager = JobManager()
@@ -279,7 +280,7 @@ class TestCreateJob:
         assert job.results is None
 
     def test_exception_in_pipeline_marks_job_failed(self, tmp_path, monkeypatch):
-        def raising_run_job(config, job_id, configure_logging=True):
+        def raising_run_job(config, job_id, configure_logging=True, **kwargs):
             raise ValueError("boom")
 
         monkeypatch.setattr("fisheye.runner.run_job", raising_run_job)
@@ -292,6 +293,76 @@ class TestCreateJob:
 
         assert job.status == JobStatus.FAILED
         assert job.error == "boom"
+
+
+class TestFolderSnapshot:
+    """What the results folder held as the job ended, kept with the job."""
+
+    ROWS = [
+        {"Source.Name": "earlier.aris", "net_count": 3, "job_id": "earlier-job"},
+        {"Source.Name": "clipA.aris", "net_count": 1, "job_id": "this"},
+    ]
+
+    def test_it_is_kept_and_survives_a_restart(self, tmp_path, monkeypatch):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
+            kwargs["on_folder_snapshot"](list(self.ROWS))
+            return _SAMPLE_RESULTS
+
+        monkeypatch.setattr("fisheye.runner.run_job", fake_run_job)
+        manager = JobManager()
+        job_id = manager.create_job(
+            {"input_path": str(tmp_path), "output_dir": str(tmp_path)}
+        )
+        job = _wait_for_terminal_status(manager, job_id)
+
+        assert job.folder_snapshot == self.ROWS
+        assert JobManager().get_job(job_id).folder_snapshot == self.ROWS
+
+    def test_a_job_that_was_never_given_one_has_none(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "fisheye.runner.run_job",
+            lambda config, job_id, configure_logging=True, **kwargs: _SAMPLE_RESULTS,
+        )
+        manager = JobManager()
+        job_id = manager.create_job(
+            {"input_path": str(tmp_path), "output_dir": str(tmp_path)}
+        )
+        _wait_for_terminal_status(manager, job_id)
+        assert JobManager().get_job(job_id).folder_snapshot is None
+
+    def test_a_failed_job_keeps_it_too(self, tmp_path, monkeypatch):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
+            kwargs["on_folder_snapshot"](list(self.ROWS))
+            raise ValueError("boom")
+
+        monkeypatch.setattr("fisheye.runner.run_job", fake_run_job)
+        manager = JobManager()
+        job_id = manager.create_job(
+            {"input_path": str(tmp_path), "output_dir": str(tmp_path)}
+        )
+        job = _wait_for_terminal_status(manager, job_id)
+        assert job.status == JobStatus.FAILED
+        assert JobManager().get_job(job_id).folder_snapshot == self.ROWS
+
+
+class TestResultsFolderErrors:
+    @pytest.mark.parametrize("error", [ResultsFolderBusy, ResultsFolderNeedsAttention])
+    def test_the_engines_own_words_are_shown(self, tmp_path, monkeypatch, error):
+        message = "Another FishEye job is writing to this folder."
+
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
+            raise error(message)
+
+        monkeypatch.setattr("fisheye.runner.run_job", fake_run_job)
+        manager = JobManager()
+        job_id = manager.create_job(
+            {"input_path": str(tmp_path), "output_dir": str(tmp_path)}
+        )
+        job = _wait_for_terminal_status(manager, job_id)
+
+        assert job.status == JobStatus.FAILED
+        assert job.error == message
+        assert job.error_type == error.__name__
 
 
 _OOM = "CUDA out of memory. Tried to allocate 2.00 GiB."
@@ -370,6 +441,81 @@ class TestProgressQueueRecordsFileFailures:
         ]
         # every event still reaches the queue for the websocket stream
         assert q.qsize() == 7
+
+    def test_names_a_file_that_was_not_tried_because_it_could_not_be_saved(self):
+        failures, _ = self._record(
+            [
+                {
+                    "event": "safe_execution_failed",
+                    "function": "_run",
+                    "file": "a.aris",
+                    "error": "a file named a.txt is already there",
+                    "retries": 0,
+                }
+            ]
+        )
+
+        assert failures == [
+            {
+                "file": "a.aris",
+                "error": "a file named a.txt is already there",
+                "unreadable": False,
+                "cause": None,
+            }
+        ]
+
+    def test_names_a_failed_file_when_the_engine_says_which_it_was(self):
+        """A newer engine follows the failure with the recording's name."""
+        events = _failed_file_events("/data/clipA.aris") + [
+            {"event": "recording_failed", "file": "clipA.aris", "error": _OOM}
+        ]
+        failures = []
+        q = _ProgressQueue([], failures)
+        for event in events[:-1]:
+            q.put(event)
+        unnamed = q.summary()
+        assert unnamed["file_failures"][0]["file"] is None
+
+        q.put(events[-1])
+
+        assert failures == [
+            {"file": "clipA.aris", "error": _OOM, "unreadable": False, "cause": None}
+        ]
+        # Published again, and the copy a reader already held is as it was.
+        named = q.summary()
+        assert named["revision"] > unnamed["revision"]
+        assert named["file_failures"][0]["file"] == "clipA.aris"
+        assert unnamed["file_failures"][0]["file"] is None
+
+    def test_a_name_is_not_given_to_a_failure_that_already_has_one(self):
+        failures, _ = self._record(
+            _unreadable_file_events("/data/broken.aris", "bad header")
+            + [{"event": "recording_failed", "file": "other.aris", "error": "x"}]
+        )
+
+        assert [failure["file"] for failure in failures] == ["broken.aris"]
+
+    def test_a_recording_tried_again_until_it_worked_is_one_file_done(self):
+        """As a newer engine reports it: what went wrong on the way is in
+        the log, the recording is done once, and nothing is listed as lost."""
+        export_failures = []
+        failures = []
+        q = _ProgressQueue([], failures, export_failures=export_failures)
+        for event in [
+            {"event": "files_discovered", "num_files": 1},
+            {"event": "initialized_dataloader", "filepath": "/data/a.aris"},
+            {"event": "export_attempt_failed", "export_type": "detailed_csv"},
+            {"event": "safe_execution_exception", "function": "_run", "attempt": 1},
+            {"event": "initialized_dataloader", "filepath": "/data/a.aris"},
+            {"event": "processed_file_stats", "file_index": 0},
+        ]:
+            q.put(event)
+
+        summary = q.summary()
+        assert summary["files_complete"] == 1
+        assert summary["file_failures"] == []
+        assert summary["export_failures"] == []
+        assert failures == [] and export_failures == []
 
     def test_does_not_blame_the_previous_file_for_a_failure_before_opening(self):
         # fisheye validates frames and reads metadata before it logs
@@ -618,8 +764,8 @@ class TestExplainNothingProcessed:
         assert error_type == "AllFilesSkipped"
         assert message == (
             f"Nothing was processed. All 3 files already have results in {out}, "
-            "so FishEye skipped them. To process them again, choose a different "
-            "results folder."
+            "so FishEye skipped them. To process them again, start the job "
+            "again and choose to save to a new folder or to overwrite."
         )
 
     def test_the_one_file_already_processed(self, tmp_path):
@@ -748,7 +894,7 @@ class TestNothingProcessedEndToEnd:
         retries and the job said only "No files were processed. Output files
         may already exist in the output directory."."""
 
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -789,7 +935,7 @@ class TestNothingProcessedEndToEnd:
     ):
         from fisheye_ui.job_manager import build_telemetry_payload
 
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -828,6 +974,10 @@ _MIXED_JOB_SUMMARY = {
     "files_total": 3,
     "files_complete": 1,
     "files_skipped": 2,
+    "folder_finished": 0,
+    "folder_unknown_counts": 0,
+    "echotastic_kept": 0,
+    "record_waiting": False,
     "job_finished": True,
     "file_failures": [
         {"file": None, "error": _OOM, "unreadable": False, "cause": None},
@@ -860,10 +1010,43 @@ class TestProgressQueueKeepsASummary:
             "files_total": 0,
             "files_complete": 0,
             "files_skipped": 0,
+            "folder_finished": 0,
+            "folder_unknown_counts": 0,
+            "echotastic_kept": 0,
+            "record_waiting": False,
             "job_finished": False,
             "file_failures": [],
             "export_failures": [],
         }
+
+    def test_keeps_what_the_folder_already_held(self):
+        q = self._queue()
+        q.put({"event": "folder_counts_unknown", "finished": 125, "unknown": 12})
+        summary = q.summary()
+        assert summary["folder_finished"] == 125
+        assert summary["folder_unknown_counts"] == 12
+        assert summary["revision"] == 1
+
+    def test_says_while_rows_for_the_record_file_are_waiting(self):
+        q = self._queue()
+        assert q.summary()["record_waiting"] is False
+        q.put({"event": "processed_files_record_not_written", "rows_waiting": 1})
+        assert q.summary()["record_waiting"] is True
+        # The file was closed and the rows went in.
+        q.put({"event": "processed_files_record_written"})
+        assert q.summary()["record_waiting"] is False
+        # Still waiting when the job ended.
+        q.put({"event": "processed_files_record_incomplete", "rows_missing": 2})
+        assert q.summary()["record_waiting"] is True
+
+    def test_counts_each_kept_echotastic_file_once(self):
+        q = self._queue()
+        reason = "it has been changed since FishEye wrote it"
+        # The engine tries a recording again when putting it in place fails.
+        q.put({"event": "echotastic_file_kept", "file": "a.aris", "reason": reason})
+        q.put({"event": "echotastic_file_kept", "file": "a.aris", "reason": reason})
+        q.put({"event": "echotastic_file_kept", "file": "b.aris", "reason": reason})
+        assert q.summary()["echotastic_kept"] == 2
 
     def test_records_what_happened_to_each_file(self):
         q = self._queue()
@@ -1024,7 +1207,7 @@ class TestProgressQueueKeepsASummary:
 
 class TestJobSummaryEndToEnd:
     def _run(self, tmp_path, monkeypatch, events, results):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -1100,7 +1283,7 @@ class TestJobSummaryEndToEnd:
     def test_a_cancelled_job_keeps_what_it_had_counted(self, tmp_path, monkeypatch):
         started = threading.Event()
 
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -1301,6 +1484,34 @@ class TestProgressQueueRecordsWrittenFiles:
         output_files = []
         return _ProgressQueue([], [], [], {}, output_files), output_files
 
+    def test_a_predictions_file_is_the_jobs_but_not_an_export(self, tmp_path):
+        """It is offered among the downloads, in its own folder, and is not
+        counted with the export options the user ticked."""
+        exports_saved = {}
+        output_files = []
+        q = _ProgressQueue([], [], [], exports_saved, output_files)
+        predictions = tmp_path / "fisheye_predictions" / "job" / "clipA.aris.json"
+        predictions.parent.mkdir(parents=True)
+        predictions.write_text("{}")
+
+        q.put({"event": "exported_predictions", "output_dir": str(predictions)})
+
+        assert [(f["path"], f["type"]) for f in output_files] == [
+            (str(predictions), "predictions")
+        ]
+        assert exports_saved == {}
+
+        job = Job(
+            id="job",
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 1, 1),
+            config={},
+            output_dir=str(tmp_path),
+            output_files=output_files,
+        )
+        [owned] = job_outputs(job).files
+        assert owned.name == "fisheye_predictions/job/clipA.aris.json"
+
     def test_records_each_file_with_its_type_size_and_time(self, tmp_path):
         q, output_files = self._queue()
         fc = tmp_path / "FCe_clipA_ID_.txt"
@@ -1457,7 +1668,7 @@ class TestOutputFilesEndToEnd:
     def test_a_job_records_what_it_wrote_and_its_settings_file(
         self, tmp_path, monkeypatch
     ):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -1484,7 +1695,7 @@ class TestOutputFilesEndToEnd:
             job_manager_module, "_write_params_json", lambda *args: None
         )
 
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -1500,7 +1711,7 @@ class TestOutputFilesEndToEnd:
 
 class TestExportOutcomesEndToEnd:
     def _run(self, tmp_path, monkeypatch, events, results=None):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             q = progress_queue.get()
@@ -2035,7 +2246,7 @@ class TestConcurrency:
         assert not calls
 
     def _blocking_run_job(self, started_event, release_event):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             started_event.set()
             release_event.wait(timeout=5)
             return [[_crossing("clip.aris", 0, 1, "Up")]]
@@ -2327,7 +2538,7 @@ class TestInterruptedJobKeepsItsProgress:
     def _start(self, tmp_path, monkeypatch, engine):
         reached, release = threading.Event(), threading.Event()
 
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             from fisheye.common.logging import progress_queue
 
             engine(progress_queue.get(), Path(config["output_dir"]))
@@ -2449,7 +2660,7 @@ class TestInterruptedJobKeepsItsProgress:
             finish()
 
     def test_saving_stops_when_the_engine_returns(self, tmp_path, monkeypatch, clock):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             return [[_crossing("clipA.aris", 0, 1, "Up")]]
 
         monkeypatch.setattr("fisheye.runner.run_job", fake_run_job)
@@ -2463,7 +2674,7 @@ class TestInterruptedJobKeepsItsProgress:
         assert job.progress_queue._save is None
 
     def test_saving_stops_when_the_engine_raises(self, tmp_path, monkeypatch, clock):
-        def fake_run_job(config, job_id, configure_logging=True):
+        def fake_run_job(config, job_id, configure_logging=True, **kwargs):
             raise RuntimeError("engine fell over")
 
         monkeypatch.setattr("fisheye.runner.run_job", fake_run_job)

@@ -13,7 +13,19 @@ import {
   formatBytes,
   groupExportFailures,
   describeChangedOutputs,
+  describeCounted,
+  describeExportKinds,
+  describeRecordingExports,
+  describeRun,
+  folderRuns,
+  keptEchotasticNote,
   findSummaryFile,
+  formatRunTime,
+  loadFolderResults,
+  otherRunRecordings,
+  otherRuns,
+  showsFolderSection,
+  unknownCountsNote,
   interruptedCountsNote,
   labelForFile,
   LEGACY_OUTPUTS_NOTE,
@@ -174,6 +186,21 @@ describe('buildClips', () => {
     expect(filesOf(clips, 'A.aris')).toEqual([`2026-01-01_${JOB}_A.csv`])
     expect(filesOf(clips, 'site_A.aris')).toEqual([`2026-01-01_${JOB}_site_A.csv`])
     expect(filesOf(clips, 'x_A.ddf')).toEqual([`2026-01-01_${JOB}_x_A.csv`])
+  })
+
+  it('puts a predictions file under the recording it is named after', () => {
+    const rows = [{ 'Source.Name': 'A.aris' }, { 'Source.Name': 'A.aris.aris' }, { 'Source.Name': 'B.ddf' }]
+    const files = [
+      { filename: `fisheye_predictions/${JOB}/A.aris.json`, type: 'predictions' },
+      { filename: `fisheye_predictions/${JOB}/A.aris.aris.json`, type: 'predictions' },
+      { filename: `fisheye_predictions/${JOB}/B.ddf.json`, type: 'predictions' },
+      { filename: `${JOB}_params.json`, type: 'settings' },
+    ]
+    const clips = buildClips(rows, files, JOB)
+    expect(filesOf(clips, 'A.aris')).toEqual([`fisheye_predictions/${JOB}/A.aris.json`])
+    expect(filesOf(clips, 'A.aris.aris')).toEqual([`fisheye_predictions/${JOB}/A.aris.aris.json`])
+    expect(filesOf(clips, 'B.ddf')).toEqual([`fisheye_predictions/${JOB}/B.ddf.json`])
+    expect(labelForFile(files[0].filename, 'predictions')).toBe('FishEye predictions')
   })
 
   it('does not put the summary CSV under a clip called summary', () => {
@@ -903,5 +930,124 @@ describe('an interrupted job', () => {
       expect(filterOtherFiles(files, '')).toBe(files)
       expect(filterOtherFiles(files, '   ')).toBe(files)
     })
+  })
+})
+
+describe('the whole results folder', () => {
+  const format = date => date.toISOString().slice(0, 16)
+  const FOLDER = {
+    recordings: [
+      { name: 'a.aris', absolute_up: 4, absolute_down: 1, net_count: 3, job_id: 'earlier', job_started_at: '2026-12-20T17:00:00+00:00', processed_at: '2026-12-20T17:05:00+00:00', exports: ['fc', 'detailed_csv'], note: '', this_job: false },
+      { name: 'old.aris', absolute_up: null, absolute_down: null, net_count: null, job_id: '', job_started_at: '', processed_at: '', exports: ['fc'], note: 'Counted earlier; its counts are not available', this_job: false },
+      { name: 'b.aris', absolute_up: 2, absolute_down: 0, net_count: 2, job_id: 'abc', job_started_at: '', processed_at: '', exports: ['fc'], note: '', this_job: true },
+    ],
+    runs: [
+      { job_id: 'earlier', job_started_at: '2026-12-20T17:00:00+00:00', recordings: 1, exports: ['fc', 'detailed_csv'], this_job: false },
+      { job_id: '', job_started_at: '', recordings: 1, exports: ['fc'], this_job: false },
+      { job_id: 'abc', job_started_at: '', recordings: 1, exports: ['fc'], this_job: true },
+    ],
+    this_job: { recordings: 1, absolute_up: 2, absolute_down: 0, net_count: 2, unknown_counts: 0 },
+    folder: { recordings: 3, absolute_up: 6, absolute_down: 1, net_count: 5, unknown_counts: 1 },
+  }
+
+  it('loads the folder for a job', async () => {
+    const fetchFn = async url => {
+      expect(url).toBe('/jobs/abc/folder-results')
+      return response(200, FOLDER)
+    }
+    expect(await loadFolderResults('abc', fetchFn)).toEqual({ folder: FOLDER })
+  })
+
+  it('reports a failure without throwing', async () => {
+    expect((await loadFolderResults('abc', async () => response(500, { detail: 'boom' }))).error).toBe('boom')
+    const dropped = await loadFolderResults('abc', async () => {
+      throw new TypeError('Failed to fetch')
+    })
+    expect(dropped.error).toMatch(/could not reach the FishEye server/)
+  })
+
+  it('picks out the recordings and runs that are not this job\'s', () => {
+    expect(otherRunRecordings(FOLDER).map(recording => recording.name)).toEqual(['a.aris', 'old.aris'])
+    expect(otherRuns(FOLDER).map(run => run.job_id)).toEqual(['earlier', ''])
+    expect(otherRunRecordings(null)).toEqual([])
+  })
+
+  it('has a section only when the folder holds more than this job counted', () => {
+    expect(showsFolderSection(FOLDER)).toBe(true)
+    expect(showsFolderSection({ ...FOLDER, recordings: FOLDER.recordings.slice(2) })).toBe(false)
+    expect(showsFolderSection(null)).toBe(false)
+  })
+
+  it('shows a recorded time as a date and time, and nothing for none', () => {
+    expect(formatRunTime('2026-12-20T09:05:00-08:00', format)).toBe('2026-12-20T17:05')
+    expect(formatRunTime('', format)).toBe('')
+    expect(formatRunTime('not a time', format)).toBe('')
+    expect(formatRunTime('2026-12-20T09:05:00-08:00')).not.toBe('')
+  })
+
+  it('says when a recording was counted and what was exported for it', () => {
+    const [counted, old] = FOLDER.recordings
+    expect(describeCounted(counted, format)).toBe('2026-12-20T17:05')
+    expect(describeCounted(old, format)).toBe('Time not recorded')
+    expect(describeExportKinds(counted.exports)).toBe('FC file, Detailed CSV')
+    expect(describeExportKinds([])).toBe('')
+  })
+
+  it('describes each other run by when it started and what it exported', () => {
+    const [earlier, unknown] = otherRuns(FOLDER)
+    expect(describeRun(earlier, format)).toBe('Run started 2026-12-20T17:00 · 1 recording · FC file, Detailed CSV')
+    expect(describeRun(unknown, format)).toBe('An earlier run, time not recorded · 1 recording · FC file')
+    expect(describeRun({ job_id: 'x', job_started_at: '', recordings: 12, exports: [] }, format)).toBe(
+      'An earlier run, time not recorded · 12 recordings'
+    )
+  })
+
+  it('lists every run, this job\'s last and named as such', () => {
+    expect(folderRuns(FOLDER).map(run => run.job_id)).toEqual(['earlier', '', 'abc'])
+    expect(folderRuns(null)).toEqual([])
+    const [, , own] = folderRuns(FOLDER)
+    expect(describeRun(own, format)).toBe('This run · 1 recording · FC file')
+    expect(describeRun({ ...own, job_started_at: '2026-12-27T17:00:00+00:00' }, format)).toBe(
+      'This run, started 2026-12-27T17:00 · 1 recording · FC file'
+    )
+  })
+
+  it('flags Echotastic files that were kept', () => {
+    const kept = name => ({ name, exports: ['fc'], echotastic_kept: true })
+    expect(describeRun({ job_id: 'x', job_started_at: '', recordings: 3, exports: ['fc'], echotastic_kept: 2 }, format)).toBe(
+      'An earlier run, time not recorded · 3 recordings · FC file · 2 Echotastic files kept'
+    )
+    expect(describeRecordingExports(kept('a.aris'))).toBe('FC file · Echotastic file kept')
+    expect(describeRecordingExports({ exports: [], echotastic_kept: true })).toBe('Echotastic file kept')
+    expect(describeRecordingExports({ exports: ['fc'] })).toBe('FC file')
+
+    const folder = {
+      recordings: [
+        { ...kept('a.aris'), this_job: true },
+        { ...kept('b.aris'), this_job: false },
+        { name: 'c.aris', exports: ['fc'], this_job: true },
+      ],
+    }
+    expect(keptEchotasticNote(folder, true)).toBe(
+      "The Echotastic file of a.aris was kept as it was, because it may hold an analyst's marks. " +
+      "This job did not move or replace it, so it is not among this job's files."
+    )
+    expect(keptEchotasticNote(folder, false)).toBe(
+      "The Echotastic file of b.aris was kept by an earlier run, because it may hold an analyst's marks."
+    )
+    expect(keptEchotasticNote(FOLDER, true)).toBeNull()
+    expect(keptEchotasticNote(null, false)).toBeNull()
+
+    const many = { recordings: Array.from({ length: 7 }, (_, i) => ({ ...kept(`r${i}.aris`), this_job: true })) }
+    expect(keptEchotasticNote(many, true)).toMatch(
+      /^The Echotastic files of 7 recordings \(r0\.aris, r1\.aris, r2\.aris, r3\.aris, r4\.aris and 2 more\) were kept as they were/
+    )
+  })
+
+  it('says when the folder total leaves recordings out', () => {
+    expect(unknownCountsNote(FOLDER)).toMatch(/^The folder total leaves out 1 recording whose counts are not known/)
+    expect(unknownCountsNote({ folder: { unknown_counts: 4 } })).toMatch(/leaves out 4 recordings/)
+    expect(unknownCountsNote({ folder: { unknown_counts: 0 } })).toBeNull()
+    expect(unknownCountsNote(null)).toBeNull()
   })
 })

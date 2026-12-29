@@ -12,12 +12,17 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from fisheye_ui import usage
 from fisheye_ui.enums import JobStatus
+from fisheye_ui.folder_results import folder_results
 from fisheye_ui.output_paths import (
     OutputNameConflict,
-    has_existing_predictions,
+    ResultsFolderUnusable,
+    find_existing_results,
     next_available_output_dir,
+    reserve_new_output_dir,
+    settings_differences,
+    settle_results_folder,
 )
-from fisheye_ui.job_manager import job_manager, job_summary
+from fisheye_ui.job_manager import MAX_CONCURRENT_JOBS, job_manager, job_summary
 from fisheye_ui.job_outputs import JobOutputs, ResultsFolderUnavailable, job_outputs
 from fisheye_ui.validation import (
     WeightsPathError,
@@ -25,6 +30,8 @@ from fisheye_ui.validation import (
     resolve_custom_weights,
 )
 from fisheye_ui.schemas import (
+    FolderCheckResponse,
+    FolderResultsResponse,
     JobCreateRequest,
     JobCreatedResponse,
     JobResponse,
@@ -94,28 +101,100 @@ def _prepare_job(request: JobCreateRequest) -> dict:
         request.output_dir or (input_path if input_path.is_dir() else input_path.parent)
     )
 
+    choice = request.existing_results
+    if choice is not None and not _is_folder_confirmed(request, output_dir):
+        # The answer was given about another folder. Ask about this one.
+        choice = None
+    # An explicit choice of a new folder is kept whatever the folder holds
+    # by now. How older clients confirmed a rerun is not: for them a new
+    # folder was only ever made when there were results to keep apart.
+    wants_new_folder = choice == "new_folder"
+    if choice is None and request.confirm_rerun:
+        choice = "new_folder"
+
+    # Before the folder is read: what it holds is only settled once no
+    # other job is writing to it and nothing is left half-done in it.
     try:
-        existing = has_existing_predictions(
+        settle_results_folder(
+            output_dir,
+            # With one job running at a time, a second job for the folder
+            # waits for the first. With more, both would start.
+            queued_behind_own=MAX_CONCURRENT_JOBS == 1,
+        )
+    except ResultsFolderUnusable as e:
+        # 423 Locked, not 409: that one opens the dialog below.
+        raise HTTPException(status_code=423, detail=str(e))
+
+    try:
+        found = find_existing_results(
             input_path, output_dir, export_options=request.export_options
         )
     except OutputNameConflict as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if existing:
+
+    if not found.finished and wants_new_folder:
+        # The user was told that nothing in this folder would be touched
+        # and where the results would go. That still holds, even though
+        # what made them ask (a finished recording) is no longer found.
+        output_dir = reserve_new_output_dir(output_dir, request.new_folder_dir)
+    elif not found.finished:
+        # Nothing here to skip, keep or replace, whatever was chosen for a
+        # folder that looked different a moment ago.
+        choice = None
+    else:
         suggested_output_dir = next_available_output_dir(output_dir)
-        if not request.confirm_rerun:
+        # With nothing left to process, "process remaining" would be a job
+        # that does nothing.
+        choices = ["new_folder", "overwrite"]
+        if found.remaining:
+            choices.insert(0, "process_remaining")
+        if choice is None:
             raise HTTPException(
                 status_code=409,
                 detail={
-                    "message": "Some files at this location already have predictions.",
+                    "message": "Some files at this location already have results.",
                     "existing_output_dir": str(output_dir),
                     "suggested_output_dir": str(suggested_output_dir),
+                    "finished": len(found.finished),
+                    "remaining": len(found.remaining),
+                    "choices": choices,
+                    "default_choice": choices[0],
+                    "settings_differences": settings_differences(
+                        found, _settings_to_compare(request)
+                    ),
+                    # For the warning about the folder's totals, and for
+                    # the overwrite popup.
+                    "folder_counts": found.unknown_counts(),
+                    "protected_echotastic": found.protected_echotastic(),
                 },
             )
-        # Write the rerun to a new directory instead of overwriting existing results or having FishEye
-        # silently skip every file because the output already exists
-        output_dir = suggested_output_dir
+        if choice not in choices:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Every recording here already has results, so there is "
+                    "nothing left to process. Save to a new folder or "
+                    "overwrite the existing results instead."
+                ),
+            )
+        if choice == "new_folder":
+            # A new directory, so the existing results are neither replaced
+            # nor the reason FishEye skips every file. The one the dialog
+            # showed, and made now so that no other job is given it.
+            output_dir = reserve_new_output_dir(output_dir, request.new_folder_dir)
 
-    config = request.model_dump(exclude={"confirm_rerun"})
+    config = request.model_dump(
+        exclude={
+            "confirm_rerun",
+            "existing_results",
+            "new_folder_dir",
+            "confirmed_output_dir",
+        }
+    )
+    # What the user chose, for the job's own pages, and what that is to the
+    # engine, which knows only "skip" and "overwrite".
+    config["existing_results_choice"] = choice
+    config["existing_results"] = "overwrite" if choice == "overwrite" else "skip"
     config["output_dir"] = str(output_dir)
     if config["weights_source"] is None:
         del config["weights_source"]
@@ -124,6 +203,32 @@ def _prepare_job(request: JobCreateRequest) -> dict:
         # relative path to the same place, but does not expand "~".
         config["platform"]["model"]["weights"] = str(custom_weights)
     return config
+
+
+def _is_folder_confirmed(request: JobCreateRequest, output_dir: Path) -> bool:
+    """Whether a choice about existing results was made about the folder
+    the job would write to. A client that does not say which folder its
+    dialog described is taken at its word."""
+    confirmed = request.confirmed_output_dir
+    if not confirmed:
+        return True
+    try:
+        return Path(confirmed).resolve() == output_dir.resolve()
+    except OSError:
+        return False
+
+
+def _settings_to_compare(request: JobCreateRequest) -> dict:
+    """The new job's settings as the results folder's record file writes
+    them, to set against those of the recordings already finished."""
+    model = request.platform.get("model")
+    weights = model.get("weights") if isinstance(model, dict) else None
+    return {
+        # The record keeps the weights file's name, not its path.
+        "model": Path(weights).name if isinstance(weights, str) and weights else None,
+        "upstream_direction": request.upstream_direction.value,
+        "distance_offset": request.distance_offset,
+    }
 
 
 @router.post("", response_model=JobCreatedResponse, status_code=201)
@@ -137,6 +242,37 @@ async def create_job(request: JobCreateRequest, http_request: Request):
     if usage.is_limited(username):
         usage.record_job(username)
     return JobCreatedResponse(id=job_id, output_dir=config["output_dir"])
+
+
+@router.get("/folder-check", response_model=FolderCheckResponse)
+def check_results_folder(input_path: str = "", output_dir: Optional[str] = None):
+    """What the results folder a job would write to already holds, for the
+    form to warn about before Start is pressed: finished recordings whose
+    counts are not known are left out of the folder's totals.
+
+    When an input recording is already finished, pressing Start opens the
+    dialog, which gives this warning itself. When none is, there is no
+    dialog, and the form shows it from this.
+
+    Only reads: nothing is put right or written here, unlike Start (see
+    _prepare_job). Anything that cannot be read answers as an empty folder;
+    Start is where problems are reported.
+
+    Registered before /{job_id}, like /active. Sync def: it reads a folder.
+    """
+    if not input_path:
+        return FolderCheckResponse()
+    try:
+        source = Path(input_path)
+        if not source.exists():
+            return FolderCheckResponse()
+        folder = Path(output_dir or (source if source.is_dir() else source.parent))
+        found = find_existing_results(source, folder)
+        return FolderCheckResponse(
+            **found.unknown_counts(), input_finished=len(found.finished)
+        )
+    except (OSError, ValueError):
+        return FolderCheckResponse()
 
 
 @router.get("/active")
@@ -217,6 +353,15 @@ def list_outputs(job_id: str):
         changed=outputs.changed,
         legacy=outputs.legacy,
     )
+
+
+@router.get("/{job_id}/folder-results", response_model=FolderResultsResponse)
+def get_folder_results(job_id: str):
+    # Sync def for the same reason as list_outputs: it reads the folder.
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return folder_results(job)
 
 
 @router.get("/{job_id}/outputs/download-all")

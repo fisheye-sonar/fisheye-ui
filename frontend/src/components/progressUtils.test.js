@@ -15,6 +15,8 @@ import {
   parseDetectorProgress,
   showsResults,
   skippedFilesMessage,
+  unknownFolderCountsMessage,
+  echotasticKeptMessage,
   summarizeError,
 } from './progressUtils'
 
@@ -219,6 +221,30 @@ describe('formatLogEntry', () => {
         error: 'CUDA out of memory',
       })
     ).toBe('A file failed after 3 attempts and was skipped · CUDA out of memory')
+  })
+
+  it('names a file that was not tried because its results could not be saved', () => {
+    expect(
+      formatLogEntry({
+        event: 'safe_execution_failed',
+        function: '_run',
+        file: 'a.aris',
+        retries: 0,
+        error: 'a file named a.txt is already there',
+      })
+    ).toBe('a.aris was not processed · a file named a.txt is already there')
+  })
+
+  it('says which file it was when the engine names it afterwards', () => {
+    expect(formatLogEntry({ event: 'recording_failed', file: '/data/a.aris', error: 'CUDA out of memory' })).toBe(
+      'The file that failed was a.aris'
+    )
+  })
+
+  it('reports a write that failed on one attempt as that, not as a lost file', () => {
+    expect(
+      formatLogEntry({ event: 'export_attempt_failed', export_type: 'detailed_csv', error: 'No space left on device' })
+    ).toMatch(/^Could not write the .+ on this attempt · No space left on device$/)
   })
 
   it('still reads sensibly when the reason is unknown', () => {
@@ -738,10 +764,10 @@ describe('skippedFilesMessage', () => {
 
   it('says how many files were skipped and why', () => {
     expect(skippedFilesMessage(1)).toBe(
-      'Skipped 1 file that was already processed. Its existing results were left as they are.'
+      'Skipped 1 file that was already finished. Its existing results were left as they are. To process it again, start the job again and choose Save to a new folder or Overwrite.'
     )
     expect(skippedFilesMessage(12)).toBe(
-      'Skipped 12 files that were already processed. Their existing results were left as they are.'
+      'Skipped 12 files that were already finished. Their existing results were left as they are. To process them again, start the job again and choose Save to a new folder or Overwrite.'
     )
   })
 })
@@ -931,5 +957,60 @@ describe('cancelledMessage', () => {
     for (const options of [null, ['summary_csv'], ['fc'], ['summary_csv', 'fc']]) {
       expect(cancelledMessage(options)).not.toMatch(/No output files were saved|will be missing/)
     }
+  })
+})
+
+describe('unknownFolderCountsMessage', () => {
+  it('is null when every count in the folder is known', () => {
+    expect(unknownFolderCountsMessage(125, 0)).toBeNull()
+    expect(unknownFolderCountsMessage(0, 0)).toBeNull()
+  })
+
+  it('says how many finished recordings the folder totals leave out', () => {
+    expect(unknownFolderCountsMessage(125, 12)).toBe(
+      '125 recordings already in the results folder are finished. Counts are unavailable for 12 of them. ' +
+      'These 12 are excluded from the folder totals, unless this job processes them again.'
+    )
+    expect(unknownFolderCountsMessage(1, 1)).toBe(
+      '1 recording already in the results folder is finished. Counts are unavailable for 1 of them. ' +
+      'This 1 is excluded from the folder totals, unless this job processes them again.'
+    )
+  })
+})
+
+describe('echotasticKeptMessage', () => {
+  it('is null when none was kept', () => {
+    expect(echotasticKeptMessage(0)).toBeNull()
+  })
+
+  it('says how many were kept and that none was replaced', () => {
+    expect(echotasticKeptMessage(1)).toMatch(/^Kept 1 Echotastic file where it was, because it may hold an analyst's marks\./)
+    expect(echotasticKeptMessage(3)).toMatch(/^Kept 3 Echotastic files where they were/)
+  })
+})
+
+describe('the folder figures in a summary', () => {
+  it('are taken into the progress state', () => {
+    const state = applySummary(initialProgressState(), {
+      revision: 1,
+      folder_finished: 125,
+      folder_unknown_counts: 12,
+      echotastic_kept: 2,
+    })
+    expect(state.folderFinished).toBe(125)
+    expect(state.folderUnknownCounts).toBe(12)
+    expect(state.echotasticKept).toBe(2)
+    expect(state.recordWaiting).toBe(false)
+  })
+
+  it('say when rows for the record file are waiting', () => {
+    const state = applySummary(initialProgressState(), { revision: 1, record_waiting: true })
+    expect(state.recordWaiting).toBe(true)
+    expect(applySummary(state, { revision: 2, record_waiting: false }).recordWaiting).toBe(false)
+  })
+
+  it('are zero for a summary from before they were kept', () => {
+    const state = applySummary(initialProgressState(), { revision: 1 })
+    expect([state.folderFinished, state.folderUnknownCounts, state.echotasticKept]).toEqual([0, 0, 0])
   })
 })

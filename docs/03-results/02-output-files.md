@@ -11,9 +11,20 @@ For an explanation of the upstream/downstream counts themselves, see
 ## Summary CSV
 
 One CSV file with one row per ARIS or DIDSON file, showing its upstream,
-downstream, and net fish counts. This is the same information shown in the
-in-app results table, saved as a spreadsheet you can open in Excel or Google
-Sheets.
+downstream, and net fish counts. Open it in Excel or Google Sheets.
+
+The summary lists **every finished recording in the results folder**, not only
+those the job has just processed. If you process a folder a few recordings at a
+time, the newest summary covers them all. Each row also says which job counted
+the recording (`job_id`, `job_started_at`), when (`processed_at`), which files
+were written for it (`exports`), and the model, upstream direction and distance
+offset used. There are no total rows, so a column can be summed directly.
+
+A recording counted by an earlier version of FishEye, whose counts cannot be
+recovered, has empty counts and a `note` saying so.
+
+Earlier summaries are left in place. Each one shows the folder as it was when
+its job ended.
 
 ## Detailed CSV (per file)
 
@@ -33,3 +44,19 @@ markers.
 Contains FishEye's fish tracks in the standard MOT format used by computer
 vision research and evaluation tools. Most users won't need this. It's intended
 for technical/research use.
+
+## Other files FishEye keeps in the results folder
+
+- **`fisheye_processed_files.csv`** records every attempt at every recording:
+  whether it finished, its counts, and when. FishEye reads it to decide which
+  recordings are already finished, so leave it in the folder. You can open it,
+  but close it before starting a job: while it is open in Excel, FishEye
+  cannot add to it, and keeps the new rows in
+  `fisheye_processed_files.pending.csv` until it can.
+- **`fisheye_predictions`** holds one file per recording with the marks FishEye
+  predicted, written whenever an ARISFish Count File is. It is kept so that a
+  file you have corrected in ARISFish can later be compared with what FishEye
+  first predicted. FishEye never changes these files.
+- **`replaced_` folders** hold results that an **Overwrite** replaced. They are
+  safe to delete once you no longer need the old results.
+- **`<job id>_params.json`** records the settings a job was run with.

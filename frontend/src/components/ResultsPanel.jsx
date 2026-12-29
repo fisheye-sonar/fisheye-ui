@@ -9,20 +9,29 @@ import {
   formatBytes,
   groupExportFailures,
   describeChangedOutputs,
+  describeCounted,
+  describeRecordingExports,
   describeExportOutcome,
+  describeRun,
   findSummaryFile,
   interruptedCountsNote,
   labelForFile,
   LAST_SAVED_PROGRESS_NOTE,
   LEGACY_OUTPUTS_NOTE,
+  loadFolderResults,
   loadJob,
   loadOutputFiles,
   otherOutputFiles,
+  folderRuns,
+  keptEchotasticNote,
+  otherRunRecordings,
   outputSaveName,
   outputUrl,
   parseCsv,
   sharedExportFailureCause,
   showsFilter,
+  showsFolderSection,
+  unknownCountsNote,
   zipSaveName,
 } from './resultsUtils'
 import { INTERRUPTED } from './progressUtils'
@@ -180,6 +189,10 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
   // null while the files are being listed, then { files } or { error }.
   const [listing, setListing] = useState(null)
   const [listingAttempt, setListingAttempt] = useState(0)
+  // What else the results folder holds besides this job's recordings, or
+  // null: not loaded yet, or it could not be read. The page is complete
+  // without it, so a failure here is not shown.
+  const [folder, setFolder] = useState(null)
   const [expanded, setExpanded] = useState({})
   const [openClips, setOpenClips] = useState(() => new Set())
   const [filter, setFilter] = useState('')
@@ -236,6 +249,15 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
     })
     return () => { cancelled = true }
   }, [jobId, listingAttempt])
+
+  useEffect(() => {
+    let cancelled = false
+    setFolder(null)
+    loadFolderResults(jobId).then(result => {
+      if (!cancelled) setFolder(result.folder ?? null)
+    })
+    return () => { cancelled = true }
+  }, [jobId])
 
   function retryListing() {
     setListing(null)
@@ -346,6 +368,14 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
     ? clips.filter(clip => clip.sourceName?.toLowerCase().includes(filterNeedle))
     : clips
 
+  const folderRecordings = otherRunRecordings(folder)
+  const filteredFolderRecordings = filterNeedle
+    ? folderRecordings.filter(recording => recording.name.toLowerCase().includes(filterNeedle))
+    : folderRecordings
+  const folderNote = unknownCountsNote(folder)
+  const keptNote = keptEchotasticNote(folder, true)
+  const keptEarlierNote = keptEchotasticNote(folder, false)
+
   return (
     <div className="space-y-6">
       {jobLoading && <p className="text-sm text-gray-500">Loading results…</p>}
@@ -421,6 +451,87 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
               </p>
             )}
           </div>
+
+          {keptNote && (
+            <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              {keptNote}
+            </p>
+          )}
+
+          {showsFolderSection(folder) && (
+            <div>
+              <h2 className="text-sm font-medium text-gray-700 mb-1">Whole results folder</h2>
+              <p className="text-xs text-gray-500 mb-3">
+                When this job ended, these recordings in the folder still had the counts of earlier runs.
+              </p>
+              <div className="max-h-96 overflow-y-auto overflow-x-auto border border-gray-200 rounded-lg">
+                <table className="text-sm w-full">
+                  <thead className="bg-gray-50 sticky top-0">
+                    <tr>
+                      <th className="text-left px-3 py-2 font-medium text-gray-600">File</th>
+                      <th className="text-right px-3 py-2 font-medium text-gray-600">Upstream</th>
+                      <th className="text-right px-3 py-2 font-medium text-gray-600">Downstream</th>
+                      <th className="text-right px-3 py-2 font-medium text-gray-600">Net</th>
+                      <th className="text-left px-3 py-2 font-medium text-gray-600">Counted</th>
+                      <th className="text-left px-3 py-2 font-medium text-gray-600">Files exported</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredFolderRecordings.map(recording => (
+                      <tr key={recording.name} className="border-t border-gray-100" title={recording.note || undefined}>
+                        <td className="px-3 py-2 text-gray-700">{recording.name}</td>
+                        <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{recording.absolute_up ?? '—'}</td>
+                        <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{recording.absolute_down ?? '—'}</td>
+                        <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{recording.net_count ?? '—'}</td>
+                        <td className="px-3 py-2 text-gray-500 whitespace-nowrap">{describeCounted(recording)}</td>
+                        <td className="px-3 py-2 text-gray-500">{describeRecordingExports(recording) || '—'}</td>
+                      </tr>
+                    ))}
+                    {filteredFolderRecordings.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-2 text-gray-400">No recordings match “{filter}”.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                  <tfoot className="sticky bottom-0">
+                    <tr className="border-t border-gray-200 bg-gray-50">
+                      <td className="px-3 py-2 text-gray-700">This run</td>
+                      <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{totals.upstream}</td>
+                      <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{totals.downstream}</td>
+                      <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{totals.net}</td>
+                      <td colSpan={2} className="px-3 py-2 text-gray-500">
+                        {results.length === 1 ? '1 recording' : `${results.length.toLocaleString()} recordings`}
+                      </td>
+                    </tr>
+                    <tr className="border-t border-gray-200 bg-gray-50 font-medium">
+                      <td className="px-3 py-2 text-gray-700">Folder total</td>
+                      <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{folder.folder.absolute_up}</td>
+                      <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{folder.folder.absolute_down}</td>
+                      <td className="px-3 py-2 text-right text-gray-700 tabular-nums">{folder.folder.net_count}</td>
+                      <td colSpan={2} className="px-3 py-2 text-gray-500 font-normal">
+                        {folder.folder.recordings.toLocaleString()} recordings
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+              {folderNote && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">
+                  {folderNote}
+                </p>
+              )}
+              {keptEarlierNote && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">
+                  {keptEarlierNote}
+                </p>
+              )}
+              <ul className="text-xs text-gray-500 mt-3 space-y-1">
+                {folderRuns(folder).map(run => (
+                  <li key={run.job_id || 'unknown'}>{describeRun(run)}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <div>
             <div className="flex items-center justify-between mb-1">
