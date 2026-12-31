@@ -3,7 +3,12 @@ from datetime import datetime
 
 import fisheye_ui
 from fisheye_ui.enums import JobStatus
-from fisheye_ui.job_manager import Job, _ProgressQueue, build_telemetry_payload
+from fisheye_ui.job_manager import (
+    Job,
+    _ProgressQueue,
+    build_telemetry_payload,
+    summarize_results,
+)
 
 
 def _job(**overrides):
@@ -63,6 +68,32 @@ class TestBuildTelemetryPayload:
         assert payload.counts[0].absolute_up == 3
         assert payload.counts[0].absolute_down == 1
         assert payload.counts[0].net_count == 2
+
+    def test_counts_as_the_job_summarizes_them_keep_their_file_index(self):
+        """Job.results as summarize_results gives them. The second file
+        failed, which leaves a gap in the indices: the counts keep it, since
+        they are matched to the track statistics by index."""
+
+        def crossing(name, file_index, track_id=None, direction=None):
+            return {
+                "Source.Name": name,
+                "file_index": file_index,
+                "ID": track_id,
+                "Dir": direction,
+            }
+
+        results = [
+            [crossing("a.aris", 0, 1, "Up"), crossing("a.aris", 0, 2, "Up")],
+            [],
+            [crossing("c.aris", 2)],
+            [crossing("d.aris", 3, 1, "Down")],
+        ]
+        payload = build_telemetry_payload(_job(results=summarize_results(results)))
+
+        assert [
+            (c.file_index, c.absolute_up, c.absolute_down, c.net_count)
+            for c in payload.counts
+        ] == [(0, 2, 0, 2), (2, 0, 0, 0), (3, 0, 1, -1)]
 
     def test_row_without_file_index_is_dropped_not_guessed(self):
         """A summary CSV row from an older `fisheye` (before the upstream

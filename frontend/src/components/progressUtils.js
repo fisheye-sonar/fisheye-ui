@@ -14,6 +14,7 @@ export const STAGE_LABELS = {
   exported_mot_txt: 'Exporting',
   exported_echotastic_txt: 'Exporting',
   exported_xml: 'Exporting',
+  exported_predictions: 'Exporting',
   job_finished: 'Finishing',
 }
 
@@ -140,13 +141,23 @@ export function explainLoadFailure(cause) {
   return 'It may be damaged or incomplete (for example a recording that was cut short, or a copy that did not finish), or it may not be an ARIS or DIDSON recording.'
 }
 
+// How much of a failed file's reason the job page shows. fisheye writes
+// some of these reasons for the user, names the results folder in them and
+// puts what to do last ("Move or rename that file…", "Do not delete
+// .fisheye_journal.json"), so they run well past summarizeError's usual
+// length and must not be cut there. The list they are shown in scrolls.
+// The limit is only for exception text that runs on without end.
+export const FILE_FAILURE_MAX_LENGTH = 2000
+
 // The reason shown beside a failed file's name on the job page.
 export function describeFileFailure(failure) {
   if (failure.unreadable) {
     const cause = summarizeError(failure.cause)
     return `the file could not be read. ${explainLoadFailure(failure.cause)}${cause ? ` Cause: ${cause}` : ''}`
   }
-  return failure.error ? summarizeError(failure.error) : 'no reason was reported. See the log below.'
+  return failure.error
+    ? summarizeError(failure.error, FILE_FAILURE_MAX_LENGTH)
+    : 'no reason was reported. See the log below.'
 }
 
 // Internal event names look like `snake_case_identifiers`; anything with a
@@ -199,6 +210,20 @@ export function formatLogEntry(data) {
     // folder, before it starts on the rest.
     case 'FC_txt_exists_already':
       return `Skipped ${baseName(data.file) ?? 'a file'} · already processed (its results are in the results folder)`
+    case 'folder_counts_unknown':
+      return `Results folder · ${data.finished ?? 0} finished, counts unavailable for ${data.unknown ?? 0} (left out of the folder totals)`
+    case 'echotastic_file_kept':
+      return `Kept the Echotastic file of ${baseName(data.file) ?? 'a file'} · ${data.reason ?? "it may hold an analyst's marks"}`
+    case 'replaced_results_moved':
+      return `Moved the old results of ${baseName(data.file) ?? 'a file'} to ${baseName(data.replaced_dir) ?? 'a replaced folder'}`
+    case 'results_folder_recovered':
+      return `Finished saving ${baseName(data.recording) ?? 'a recording'}, which an earlier job was stopped in the middle of`
+    case 'processed_files_record_not_written':
+      return 'Could not add to fisheye_processed_files.csv (is it open in another program?) · the rows are kept and will be added when it can be written'
+    case 'processed_files_record_written':
+      return 'fisheye_processed_files.csv is up to date again'
+    case 'processed_files_record_incomplete':
+      return `fisheye_processed_files.csv is missing ${data.rows_missing ?? 'some'} rows · they are kept beside it and will be added by the next job`
     case 'no_counts':
       return `No fish detected · ${baseName(data.file_path) ?? 'file'}`
     // Length estimation is not set up in this app, so every length is
@@ -230,6 +255,8 @@ export function formatLogEntry(data) {
       return 'Exported Echotastic file'
     case 'exported_xml':
       return 'Exported XML file'
+    case 'exported_predictions':
+      return 'Saved FishEye predictions file'
     // fisheye logs a failed write and carries on with the next output, so
     // this line is the only sign that a result did not reach the disk.
     case 'export_failed':
@@ -239,6 +266,14 @@ export function formatLogEntry(data) {
           : `Could not save the ${exportFileLabel(data.export_type)}`,
         data.error
       )
+    // A newer engine: the recording's files are all saved or none are, so
+    // a write that fails ends that attempt at the recording, which is then
+    // tried again or reported as failed.
+    case 'export_attempt_failed':
+      return withReason(`Could not write the ${exportFileLabel(data.export_type)} on this attempt`, data.error)
+    // Follows the failure it names the file of.
+    case 'recording_failed':
+      return `The file that failed was ${baseName(data.file) ?? 'not named'}`
     case 'no_data_to_export':
       return 'Nothing to export for this file'
     // Logged by the app itself (job_manager.py), not the pipeline.
@@ -272,6 +307,10 @@ export function formatLogEntry(data) {
           data._cause
         )
       }
+      if (data.retries === 0) {
+        // Not tried at all: its results could not have been saved.
+        return withReason(`${baseName(data.file) ?? 'A file'} was not processed`, data.error)
+      }
       return withReason(`A file failed after ${data.retries ?? 3} attempts and was skipped`, data.error)
     case 'job_finished':
       return data.duration_sec != null
@@ -294,6 +333,14 @@ export function initialProgressState() {
     // Files left out because their results already exist. These are not
     // part of filesTotal, which counts only the files the job will attempt.
     filesSkipped: 0,
+    // Finished recordings the results folder already held when the job
+    // started, how many of them have no counts on record, and how many
+    // Echotastic files were kept because they may hold an analyst's marks.
+    folderFinished: 0,
+    folderUnknownCounts: 0,
+    echotasticKept: 0,
+    // Rows for fisheye_processed_files.csv could not be written yet.
+    recordWaiting: false,
     filesTotal: 0,
     // One { file, error, unreadable, cause } per file that exhausted its
     // retries. `file` is set only for a file that could not be read, and
@@ -337,6 +384,10 @@ export function applySummary(state, summary) {
     filesTotal: summary.files_total ?? 0,
     filesComplete: summary.files_complete ?? 0,
     filesSkipped: summary.files_skipped ?? 0,
+    folderFinished: summary.folder_finished ?? 0,
+    folderUnknownCounts: summary.folder_unknown_counts ?? 0,
+    echotasticKept: summary.echotastic_kept ?? 0,
+    recordWaiting: Boolean(summary.record_waiting),
     filesFailed: fileFailures.length,
     fileFailures,
     exportFailures: (summary.export_failures ?? []).map(failure => ({
@@ -488,9 +539,47 @@ function applyPipelineEvent(state, data) {
 // they already had results, or null if none were.
 export function skippedFilesMessage(filesSkipped) {
   if (!filesSkipped) return null
+  const again = 'start the job again and choose Save to a new folder or Overwrite.'
   return filesSkipped === 1
-    ? 'Skipped 1 file that was already processed. Its existing results were left as they are.'
-    : `Skipped ${filesSkipped.toLocaleString()} files that were already processed. Their existing results were left as they are.`
+    ? `Skipped 1 file that was already finished. Its existing results were left as they are. To process it again, ${again}`
+    : `Skipped ${filesSkipped.toLocaleString()} files that were already finished. Their existing results were left as they are. To process them again, ${again}`
+}
+
+// One line for the job page when the results folder already held finished
+// recordings with no counts on record, or null. It is the warning the
+// existing-results dialog gives, for a job that started without one.
+export function unknownFolderCountsMessage(folderFinished, folderUnknownCounts) {
+  if (!folderUnknownCounts) return null
+  const finished = folderFinished === 1 ? '1 recording' : `${folderFinished.toLocaleString()} recordings`
+  return (
+    `${finished} already in the results folder ${folderFinished === 1 ? 'is' : 'are'} finished. ` +
+    `Counts are unavailable for ${folderUnknownCounts.toLocaleString()} of them. ` +
+    `${folderUnknownCounts === 1 ? 'This 1 is' : `These ${folderUnknownCounts.toLocaleString()} are`} excluded from the folder totals, ` +
+    'unless this job processes them again.'
+  )
+}
+
+// One line for the job page when Echotastic files were left where they
+// were, or null.
+export function echotasticKeptMessage(echotasticKept) {
+  if (!echotasticKept) return null
+  return echotasticKept === 1
+    ? "Kept 1 Echotastic file where it was, because it may hold an analyst's marks. It was not moved or replaced, and no new Echotastic file was written for that recording."
+    : `Kept ${echotasticKept.toLocaleString()} Echotastic files where they were, because they may hold an analyst's marks. They were not moved or replaced, and no new Echotastic file was written for those recordings.`
+}
+
+// Shown on the job page when the results folder's record file cannot be
+// added to. While the job runs it carries on and tries again with each
+// recording. Once it has ended nothing tries again until another job saves
+// to the folder: fisheye takes up the rows left in the pending file then.
+export function recordWaitingMessage(jobEnded) {
+  const problem =
+    'FishEye could not add to fisheye_processed_files.csv in the results folder. If it is open in Excel or another program, close it. '
+  return jobEnded
+    ? problem +
+        'Nothing is lost: the missing rows are kept beside it in fisheye_processed_files.pending.csv, and FishEye adds them the next time a job saves results to this folder.'
+    : problem +
+        'The job carries on and nothing is lost: the missing rows are kept beside it and added as soon as the file can be written.'
 }
 
 // filesComplete undercounts successes: the pipeline's per-file stats logging

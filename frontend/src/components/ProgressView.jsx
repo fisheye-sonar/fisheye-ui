@@ -11,6 +11,9 @@ import {
   INTERRUPTED,
   showsResults,
   skippedFilesMessage,
+  unknownFolderCountsMessage,
+  echotasticKeptMessage,
+  recordWaitingMessage,
 } from './progressUtils'
 import { adviceForErrors } from './errorAdvice'
 import ResultsPanel, { ExportFailureList } from './ResultsPanel'
@@ -47,7 +50,7 @@ export default function ProgressView({ jobId, onBack }) {
 
   const {
     stage, detecting, detectPct, detectFrames,
-    filesComplete, filesFailed, filesSkipped, filesTotal, fileFailures, exportFailures, errorType, logEntries,
+    filesComplete, filesFailed, filesSkipped, folderFinished, folderUnknownCounts, echotasticKept, recordWaiting, filesTotal, fileFailures, exportFailures, errorType, logEntries,
     completed, cancelled, error,
   } = progress
 
@@ -213,6 +216,24 @@ export default function ProgressView({ jobId, onBack }) {
             </p>
           )}
 
+          {folderUnknownCounts > 0 && (
+            <p className="text-sm text-amber-700 bg-amber-50 rounded-lg px-3 py-2">
+              {unknownFolderCountsMessage(folderFinished, folderUnknownCounts)}
+            </p>
+          )}
+
+          {echotasticKept > 0 && (
+            <p className="text-sm text-amber-700 bg-amber-50 rounded-lg px-3 py-2">
+              {echotasticKeptMessage(echotasticKept)}
+            </p>
+          )}
+
+          {recordWaiting && (
+            <p className="text-sm text-amber-700 bg-amber-50 rounded-lg px-3 py-2">
+              {recordWaitingMessage(done)}
+            </p>
+          )}
+
           {cancelled && (
             <p className="text-sm text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
               {cancelledMessage(exportOptions)}
@@ -250,8 +271,8 @@ export default function ProgressView({ jobId, onBack }) {
               <ul className="mt-1.5 max-h-40 overflow-y-auto space-y-1 text-xs text-red-700">
                 {fileFailures.map((failure, i) => (
                   <li key={i} className="break-words">
-                    {/* Only an unreadable file is named: for any other
-                        failure the pipeline does not say which file it was. */}
+                    {/* Named when the engine says which file it was. An
+                        older engine names only a file it could not read. */}
                     <span className="font-medium">{failure.file ?? 'A file'}</span>
                     {`: ${describeFileFailure(failure)}`}
                   </li>

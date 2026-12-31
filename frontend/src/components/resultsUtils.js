@@ -197,6 +197,9 @@ const OUTPUT_TYPE_LABELS = {
   mot: 'MOT file',
   echotastic: 'Echotastic file',
   xml: 'XML file',
+  // What FishEye predicted, kept apart from the FC and Echotastic files an
+  // analyst corrects (see fisheye.export.predictions in the engine).
+  predictions: 'FishEye predictions',
   settings: 'Job settings',
 }
 
@@ -296,6 +299,8 @@ function belongsToClip(file, stem, jobId) {
     mot: () => base === `${stem}.txt`,
     echotastic: () => base === `${stem}.aris.txt`,
     xml: () => base === `FCe_${stem}_ID_.xml`,
+    // Named after the whole recording: "<stem>.aris.json".
+    predictions: () => base.endsWith('.json') && fileStem(fileStem(base)) === stem,
   }
   if (file.type) return rules[file.type]?.() ?? false
   // A listing without types: go by the name alone.
@@ -492,4 +497,130 @@ export function describeSavedExports(exportsSaved) {
     .filter(([, count]) => count > 0)
     .map(([type, count]) => (count === 1 ? exportFileLabel(type) : `${exportFileLabel(type)} (${count} files)`))
   return parts.length > 0 ? parts.join(', ') : null
+}
+
+// --- The whole results folder -------------------------------------------
+//
+// A results folder is added to by more than one job: a run that stopped
+// early is finished by a second, and a season's folder grows a few
+// recordings at a time. The job's own counts are above; these describe
+// what else the folder holds (see fisheye_ui/folder_results.py).
+
+// { folder } or { error }. `folder` is { recordings, runs, this_job,
+// folder, snapshot }: every finished recording the results folder held
+// when the job ended, each marked as this job's or not. It is kept with
+// the job, so it stays the same however the folder is changed later.
+export async function loadFolderResults(jobId, fetchFn = fetch) {
+  const action = 'Could not read the rest of the results folder'
+  try {
+    const res = await fetchFn(`/jobs/${jobId}/folder-results`)
+    if (!res.ok) return { error: await describeResponseFailure(action, res) }
+    return { folder: await res.json() }
+  } catch (err) {
+    return { error: describeCaughtError(action, err) }
+  }
+}
+
+// The recordings in the folder that other runs counted.
+export function otherRunRecordings(folder) {
+  return (folder?.recordings ?? []).filter(recording => !recording.this_job)
+}
+
+// The folder is only worth a section of its own when it holds more than
+// this job's recordings.
+export function showsFolderSection(folder) {
+  return otherRunRecordings(folder).length > 0
+}
+
+function localDateTime(date) {
+  return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+}
+
+// A time from the folder's record file ("2026-12-20T09:05:00-08:00") as
+// the reader's own date and time, or '' if there is none.
+export function formatRunTime(iso, format = localDateTime) {
+  if (!iso) return ''
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? '' : format(date)
+}
+
+// "FC file, Detailed CSV" for the kinds of file written for a recording.
+export function describeExportKinds(kinds) {
+  return (kinds ?? []).map(kind => OUTPUT_TYPE_LABELS[kind] ?? kind).join(', ')
+}
+
+// When a recording from another run was counted.
+export function describeCounted(recording, format) {
+  return formatRunTime(recording?.processed_at, format) || 'Time not recorded'
+}
+
+// One line for a run that counted recordings in the folder: when it
+// started, how many of the folder's recordings it counted, what it
+// exported, and whether it kept any Echotastic files.
+export function describeRun(run, format) {
+  const started = formatRunTime(run?.job_started_at, format)
+  const count = run?.recordings ?? 0
+  const kept = run?.echotastic_kept ?? 0
+  let name = started ? `Run started ${started}` : 'An earlier run, time not recorded'
+  if (run?.this_job) name = started ? `This run, started ${started}` : 'This run'
+  const parts = [name, count === 1 ? '1 recording' : `${count.toLocaleString()} recordings`]
+  const exported = describeExportKinds(run?.exports)
+  if (exported) parts.push(exported)
+  if (kept > 0) parts.push(kept === 1 ? '1 Echotastic file kept' : `${kept.toLocaleString()} Echotastic files kept`)
+  return parts.join(' · ')
+}
+
+// Every run with recordings in the folder, this job's last.
+export function folderRuns(folder) {
+  const runs = folder?.runs ?? []
+  return [...runs.filter(run => !run.this_job), ...runs.filter(run => run.this_job)]
+}
+
+// What a recording's row says was exported for it, with a flag when an
+// Echotastic file that may hold an analyst's marks was kept.
+export function describeRecordingExports(recording) {
+  const exported = describeExportKinds(recording?.exports)
+  if (!recording?.echotastic_kept) return exported
+  return exported ? `${exported} · Echotastic file kept` : 'Echotastic file kept'
+}
+
+// Says which Echotastic files were kept and not replaced, for this job's
+// recordings (thisJob true) or those of earlier runs, or null if none.
+export function keptEchotasticNote(folder, thisJob) {
+  const names = (folder?.recordings ?? [])
+    .filter(recording => recording.echotastic_kept && Boolean(recording.this_job) === thisJob)
+    .map(recording => recording.name)
+  if (names.length === 0) return null
+  const one = names.length === 1
+  const shown = names.slice(0, 5).join(', ')
+  const more = names.length > 5 ? ` and ${(names.length - 5).toLocaleString()} more` : ''
+  const which = one ? `The Echotastic file of ${shown}` : `The Echotastic files of ${names.length.toLocaleString()} recordings (${shown}${more})`
+  return thisJob
+    ? `${which} ${one ? 'was' : 'were'} kept as ${one ? 'it was' : 'they were'}, because ${one ? 'it' : 'they'} may hold an analyst's marks. This job did not move or replace ${one ? 'it' : 'them'}, so ${one ? 'it is' : 'they are'} not among this job's files.`
+    : `${which} ${one ? 'was' : 'were'} kept by an earlier run, because ${one ? 'it' : 'they'} may hold an analyst's marks.`
+}
+
+// Says when the page has only this job's counts to show because what else
+// the results folder holds is not known, or null. `loaded` is what
+// loadFolderResults gave: { error } when the request failed, and a folder
+// with `snapshot` false when the folder was not read as the job ended.
+// Either way the counts on the page are right; they are just not the
+// whole folder's.
+export function folderUnavailableNote(loaded) {
+  if (loaded?.error) {
+    return `The rest of the results folder could not be shown, so the counts above are this job's alone. ${loaded.error}`
+  }
+  if (loaded?.folder?.snapshot === false) {
+    return 'The rest of the results folder was not read when this job ended, so the counts above are this job\'s alone. The folder may hold recordings from other runs.'
+  }
+  return null
+}
+
+// Says when the folder total is not of every recording, or null.
+export function unknownCountsNote(folder) {
+  const unknown = folder?.folder?.unknown_counts ?? 0
+  if (!unknown) return null
+  return unknown === 1
+    ? 'The folder total leaves out 1 recording whose counts are not known: it was counted by an earlier version of FishEye, and no summary of it is in the folder.'
+    : `The folder total leaves out ${unknown.toLocaleString()} recordings whose counts are not known: they were counted by an earlier version of FishEye, and no summary of them is in the folder.`
 }

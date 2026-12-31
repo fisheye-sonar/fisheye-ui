@@ -1,5 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import UpdateBanner from './UpdateBanner'
+import ExistingResultsDialog from './ExistingResultsDialog'
+import SettingsWarning from './SettingsWarning'
+import {
+  confirmedRequest,
+  formSettings,
+  inlineSettingsDifferences,
+  inlineUnknownCountsWarning,
+  loadFolderCheck,
+  readExistingResults,
+  settingsDifferenceLines,
+} from './existingResultsUtils'
 import {
   RequestError,
   describeCaughtError,
@@ -130,9 +141,43 @@ export default function SubmitForm({ onJobCreated }) {
   const [error, setError] = useState(null)
   const [submitting, setSubmitting] = useState(false)
   const [picking, setPicking] = useState(null)
-  // Set when the backend reports the target location already has
-  // predictions (409) - holds what to show in the confirmation dialog.
-  const [rerunConfirm, setRerunConfirm] = useState(null)
+  // Set when the backend reports that some of the input recordings are
+  // already finished in the results folder (409), while the dialog that
+  // asks what to do about them is open: what the server found, with the
+  // request it was found for ({ found, request, asked }).
+  const [existingResults, setExistingResults] = useState(null)
+  // What the results folder already holds, asked whenever the input or the
+  // results folder changes. Only used to warn, before Start, when Start
+  // would open no dialog to say so: about finished recordings whose counts
+  // are not known, and about ones counted with other settings than this
+  // job's.
+  const [folderCheck, setFolderCheck] = useState(null)
+  useEffect(() => {
+    let cancelled = false
+    setFolderCheck(null)
+    if (!inputPath) return undefined
+    // After a pause: the results folder can be typed, a letter at a time.
+    const timer = setTimeout(() => {
+      loadFolderCheck(inputPath, outputDir).then(check => {
+        if (!cancelled) setFolderCheck(check)
+      })
+    }, 400)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [inputPath, outputDir])
+  const unknownCountsWarning = inlineUnknownCountsWarning(folderCheck)
+  // Compared here, with the form as it stands, so that changing a setting
+  // changes the warning at once. The folder is not asked about again: the
+  // check above runs only when a path changes. Another job finishing in
+  // the folder while the form is open is therefore not seen until then.
+  const settingsWarning = settingsDifferenceLines(
+    inlineSettingsDifferences(
+      folderCheck,
+      formSettings({ customWeightsPath, modelWeights, upstreamDirection, distanceOffset })
+    )
+  )
 
   async function browsePath(type) {
     setPicking(type)
@@ -219,10 +264,8 @@ export default function SubmitForm({ onJobCreated }) {
     )
   }
 
-  async function submitJob(confirmRerun) {
-    setError(null)
-    setSubmitting(true)
-
+  // The job as the form describes it now.
+  function buildRequest() {
     const preset = PLATFORM_PRESETS[presetKeyFor(device, detectedOs)]
     // Trimmed once: both the weights sent and where they are said to come
     // from depend on whether anything is left.
@@ -243,7 +286,7 @@ export default function SubmitForm({ onJobCreated }) {
       model: { ...preset.model, weights: customWeights || modelWeights },
     }
 
-    const body = {
+    return {
       input_path: inputPath,
       upstream_direction: upstreamDirection,
       distance_offset: distanceOffset,
@@ -253,29 +296,44 @@ export default function SubmitForm({ onJobCreated }) {
       // path has to exist already, and the backend checks that it does.
       weights_source: customWeights ? 'custom' : 'catalog',
       ...(outputDir && { output_dir: outputDir }),
-      confirm_rerun: confirmRerun,
     }
+  }
+
+  // `choice` is the user's answer from the existing-results dialog, and
+  // null on the first attempt, before the server has had to ask.
+  async function submitJob(choice) {
+    setError(null)
+    setSubmitting(true)
+
+    // An answer goes with the request the dialog was shown for, not with
+    // the form, which may have been changed since that request was sent.
+    const asked = choice && existingResults
+    const request = asked ? existingResults.request : buildRequest()
+    const body = asked ? confirmedRequest(request, existingResults.found, choice) : request
 
     try {
       const res = await fetch('/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       if (res.status === 409) {
+        // Also the answer to a choice, if the folder it was made about is
+        // no longer where the job would write: the dialog starts again.
         const { detail } = await res.json()
-        setRerunConfirm({
-          existingOutputDir: detail.existing_output_dir,
-          suggestedOutputDir: detail.suggested_output_dir,
-        })
+        setExistingResults(previous => ({
+          found: readExistingResults(detail),
+          request,
+          asked: (previous?.asked ?? 0) + 1,
+        }))
         return
       }
       if (!res.ok) {
         throw new RequestError(await describeResponseFailure('Could not start the job', res))
       }
       const { id } = await res.json()
-      setRerunConfirm(null)
+      setExistingResults(null)
       onJobCreated(id)
     } catch (err) {
       // The confirmation dialog covers the form, so close it or the reason
       // would be hidden behind it.
-      setRerunConfirm(null)
+      setExistingResults(null)
       setError(describeCaughtError('Could not start the job', err))
     } finally {
       setSubmitting(false)
@@ -299,12 +357,14 @@ export default function SubmitForm({ onJobCreated }) {
       return
     }
 
-    await submitJob(false)
+    await submitJob(null)
   }
 
   return (
     <div className="min-h-screen bg-gray-50 flex items-start justify-center py-12 px-4">
-      <div className="w-full max-w-4xl">
+      {/* Out of reach while the dialog is open, to the keyboard too: the
+          dialog is about the job as it was sent. */}
+      <div className="w-full max-w-4xl" inert={Boolean(existingResults)}>
         <div className="mb-8">
           <h1 className="text-2xl font-semibold text-gray-900">FishEye</h1>
           <p className="text-gray-500 mt-1">Predict salmon counts from ARIS and/or DIDSON sonar files.</p>
@@ -745,6 +805,14 @@ export default function SubmitForm({ onJobCreated }) {
             </div>
           </details>
 
+          <SettingsWarning lines={settingsWarning} />
+
+          {unknownCountsWarning && (
+            <p role="alert" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              {unknownCountsWarning}
+            </p>
+          )}
+
           {error && (
             <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{error}</p>
           )}
@@ -759,39 +827,16 @@ export default function SubmitForm({ onJobCreated }) {
         </form>
       </div>
 
-      {rerunConfirm && (
-        <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 px-4">
-          <div className="bg-white rounded-xl shadow-lg max-w-md w-full p-6 space-y-4">
-            <h2 className="text-lg font-semibold text-gray-900">Predictions already exist</h2>
-            <div className="text-sm text-gray-600 space-y-2">
-              <p>This location already has results:</p>
-              <p className="font-mono text-xs bg-gray-50 border border-gray-200 rounded px-2 py-1.5 break-all">
-                {rerunConfirm.existingOutputDir}
-              </p>
-              <p>Rerunning will save new results to a fresh folder instead of overwriting them:</p>
-              <p className="font-mono text-xs bg-blue-50 border border-blue-200 rounded px-2 py-1.5 break-all text-blue-800">
-                {rerunConfirm.suggestedOutputDir}
-              </p>
-            </div>
-            <div className="flex justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setRerunConfirm(null)}
-                className="px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => submitJob(true)}
-                disabled={submitting}
-                className="px-3 py-1.5 text-sm rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-medium transition-colors"
-              >
-                {submitting ? 'Starting…' : 'Rerun Anyway'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {existingResults && (
+        <ExistingResultsDialog
+          // Asked again (the folder changed): start from the first step.
+          key={existingResults.asked}
+          found={existingResults.found}
+          submitting={submitting}
+          // Not once the answer has been sent: the job would still start.
+          onCancel={() => { if (!submitting) setExistingResults(null) }}
+          onStart={choice => submitJob(choice)}
+        />
       )}
     </div>
   )

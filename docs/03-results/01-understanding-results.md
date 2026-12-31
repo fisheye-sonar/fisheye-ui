@@ -13,6 +13,20 @@ For each file, you'll see three counts:
   direction
 - **Net** — Upstream minus Downstream, giving the overall movement for that file
 
+## When the folder already held results
+
+If the results folder already held finished recordings, from an earlier job or
+because you chose **Process remaining files**, the results page also shows a
+**Whole results folder** section. It lists the recordings counted in other runs
+and gives two totals: **This run**, for the recordings this job processed, and
+**Folder total**, for every finished recording in the folder.
+
+A recording whose counts are not known is left out of the folder total, and the
+page says how many were left out.
+
+The page shows the folder as it was when the job ended. It does not change if
+a later job adds to the folder or overwrites it.
+
 ## What counts as "upstream"?
 
 Before running a job, you choose which side of the sonar image is upstream at
