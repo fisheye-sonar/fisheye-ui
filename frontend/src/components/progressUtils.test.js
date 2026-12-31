@@ -9,6 +9,7 @@ import {
   describeFileFailure,
   explainLoadFailure,
   exportFileLabel,
+  FILE_FAILURE_MAX_LENGTH,
   formatConfigLines,
   formatLogEntry,
   initialProgressState,
@@ -744,6 +745,29 @@ describe('explainLoadFailure', () => {
 describe('describeFileFailure', () => {
   it('shows the exception text for an ordinary failure', () => {
     expect(describeFileFailure({ file: 'a.aris', error: 'boom', unreadable: false })).toBe('boom')
+  })
+
+  it('shows a long reason whole, with what to do at the end of it', () => {
+    const reason =
+      'FishEye did not save the results of this recording: it would have to write 2026-07-01_120000.txt in ' +
+      'D:\\Sonar\\Kenai 2026\\results, and a file of that name is already there that FishEye cannot tell is ' +
+      'one of its own results. Nothing in the folder was changed. Move or rename that file, or choose a ' +
+      'different results folder, and process the recording again.'
+    expect(reason.length).toBeGreaterThan(300)
+    expect(describeFileFailure({ file: '2026-07-01_120000.aris', error: reason })).toBe(reason)
+  })
+
+  it('still puts a long reason on one line', () => {
+    const reason = `${'The results folder could not be changed.\n  '.repeat(10)}Do not delete .fisheye_journal.json.`
+    const shown = describeFileFailure({ file: 'a.aris', error: reason })
+    expect(shown).not.toMatch(/\n/)
+    expect(shown.endsWith('Do not delete .fisheye_journal.json.')).toBe(true)
+  })
+
+  it('cuts off a reason far longer than any written for the user', () => {
+    const shown = describeFileFailure({ file: 'a.aris', error: 'x'.repeat(FILE_FAILURE_MAX_LENGTH * 2) })
+    expect(shown).toHaveLength(FILE_FAILURE_MAX_LENGTH)
+    expect(shown.endsWith('…')).toBe(true)
   })
 
   it('says so when no reason was reported', () => {

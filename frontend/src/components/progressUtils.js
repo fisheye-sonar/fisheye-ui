@@ -141,13 +141,23 @@ export function explainLoadFailure(cause) {
   return 'It may be damaged or incomplete (for example a recording that was cut short, or a copy that did not finish), or it may not be an ARIS or DIDSON recording.'
 }
 
+// How much of a failed file's reason the job page shows. fisheye writes
+// some of these reasons for the user, names the results folder in them and
+// puts what to do last ("Move or rename that file…", "Do not delete
+// .fisheye_journal.json"), so they run well past summarizeError's usual
+// length and must not be cut there. The list they are shown in scrolls.
+// The limit is only for exception text that runs on without end.
+export const FILE_FAILURE_MAX_LENGTH = 2000
+
 // The reason shown beside a failed file's name on the job page.
 export function describeFileFailure(failure) {
   if (failure.unreadable) {
     const cause = summarizeError(failure.cause)
     return `the file could not be read. ${explainLoadFailure(failure.cause)}${cause ? ` Cause: ${cause}` : ''}`
   }
-  return failure.error ? summarizeError(failure.error) : 'no reason was reported. See the log below.'
+  return failure.error
+    ? summarizeError(failure.error, FILE_FAILURE_MAX_LENGTH)
+    : 'no reason was reported. See the log below.'
 }
 
 // Internal event names look like `snake_case_identifiers`; anything with a
