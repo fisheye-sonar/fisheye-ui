@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -33,6 +34,21 @@ from fisheye_ui.validation import (
 )
 def test_unquote_path(raw, expected):
     assert unquote_path(raw) == expected
+
+
+_SHARED_CASES = json.loads(
+    (Path(__file__).parent / "fixtures" / "settings_comparison.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+@pytest.mark.parametrize("case", _SHARED_CASES["quoted_paths"])
+def test_unquote_path_agrees_with_the_form(case):
+    """The form takes quotes off a custom weights path itself, to compare
+    the model before Start is pressed (unquotePath in the frontend's
+    existingResultsUtils.js). Both are tested against these cases."""
+    assert unquote_path(case["typed"]) == case["path"]
 
 
 class TestResolveCustomWeights:

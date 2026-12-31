@@ -401,6 +401,51 @@ class TestCreateJob:
             "distance_offset": ["0.0"],
         }
 
+    @pytest.mark.parametrize("quoted", ['"{}"', "'{}'", '"""{}"""', '  "{}"\n', '{}"'])
+    def test_the_folder_check_reads_a_quoted_path_as_start_does(
+        self, client, partly_done, quoted
+    ):
+        """A path pasted with quotes, as Windows' "Copy as path" gives it.
+        Start takes the quotes off, so the check before it must too, or the
+        form says nothing about a folder the job goes on to use."""
+        recordings, results = partly_done
+        plain = client.get(
+            "/jobs/folder-check",
+            params={"input_path": str(recordings), "output_dir": str(results)},
+        ).json()
+        assert plain["finished"] == 1 and plain["known_settings"]
+
+        check = client.get(
+            "/jobs/folder-check",
+            params={
+                "input_path": quoted.format(recordings),
+                "output_dir": quoted.format(results),
+            },
+        ).json()
+
+        assert check == plain
+        # Start agrees about which folder that is.
+        body = self._body(partly_done)
+        body["input_path"] = quoted.format(recordings)
+        body["output_dir"] = quoted.format(results)
+        res = client.post("/jobs", json=body)
+        assert res.status_code == 409
+        assert res.json()["detail"]["existing_output_dir"] == str(results)
+
+    def test_a_results_folder_of_only_quotes_is_the_default_one(
+        self, client, partly_done
+    ):
+        """As for a job: results then sit beside the recordings."""
+        recordings, results = partly_done
+        ProcessedFilesRecord(recordings).add(_record_row("a.aris"))
+
+        check = client.get(
+            "/jobs/folder-check",
+            params={"input_path": f'"{recordings}"', "output_dir": '""'},
+        ).json()
+
+        assert (check["finished"], check["input_finished"]) == (1, 1)
+
     def test_checking_the_folder_writes_nothing_and_never_fails(
         self, client, partly_done, tmp_path
     ):
@@ -621,6 +666,19 @@ class TestCreateJob:
             input_path="clip.aris", platform={"model": {"weights": weights}}
         )
         assert _settings_to_compare(request)["model"] == path["name"]
+
+    @pytest.mark.parametrize("typed", _SETTINGS_CASES["quoted_model_paths"])
+    def test_a_quoted_weights_path_is_the_same_model(self, typed):
+        """The form reads the field the same way (see the fixture), so the
+        two cannot disagree about a path pasted with quotes."""
+        from fisheye_ui.routes.jobs import _settings_to_compare
+        from fisheye_ui.schemas import JobCreateRequest
+
+        weights = typed["windows" if os.name == "nt" else "posix"]
+        request = JobCreateRequest(
+            input_path="clip.aris", platform={"model": {"weights": weights}}
+        )
+        assert _settings_to_compare(request)["model"] == typed["name"]
 
     def test_process_remaining_keeps_the_folder_and_tells_the_engine_to_skip(
         self, client, partly_done

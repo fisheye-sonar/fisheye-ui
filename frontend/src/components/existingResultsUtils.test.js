@@ -23,6 +23,7 @@ import {
   settingsDifferences,
   settingsDifferencesFor,
   unknownCountsLines,
+  unquotePath,
   weightsFileName,
 } from './existingResultsUtils'
 
@@ -328,6 +329,31 @@ describe('comparing the form\'s settings with those on record', () => {
       }
     })
   }
+
+  it('reads a path without the quotes or spaces around it, as the server does', () => {
+    expect(SETTINGS_CASES.quoted_paths.length).toBeGreaterThan(0)
+    for (const { typed, path } of SETTINGS_CASES.quoted_paths) {
+      expect(unquotePath(typed)).toBe(path)
+    }
+    expect(unquotePath(undefined)).toBe('')
+  })
+
+  for (const typed of SETTINGS_CASES.quoted_model_paths) {
+    it(`knows a pasted weights file by its name: ${typed.posix} and ${typed.windows}`, () => {
+      for (const weights of [typed.posix, typed.windows]) {
+        expect(formSettings({ customWeightsPath: weights, modelWeights: 'old.pt' }).model).toBe(typed.name)
+      }
+    })
+  }
+
+  it('does not warn about a model only because its path was pasted with quotes', () => {
+    const known = { upstream_direction: [], model: ['fish.pt'], distance_offset: [] }
+    const pasted = formSettings({ customWeightsPath: '"C:\\models\\fish.pt"', modelWeights: 'old.pt' })
+    expect(settingsDifferences(known, pasted)).toEqual([])
+    // Only quotes in the field: nothing was given, so the model chosen
+    // from the list is the one compared.
+    expect(formSettings({ customWeightsPath: ' "" ', modelWeights: 'fish.pt' }).model).toBe('fish.pt')
+  })
 
   // How the offset field stands while it holds no number.
   const FIELD = { empty: parseFloat(''), NaN }

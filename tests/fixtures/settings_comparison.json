@@ -5,6 +5,7 @@
     "tests/test_output_paths.py, tests/routes/test_jobs.py and frontend/src/components/existingResultsUtils.test.js all read this file, so that the two keep to one rule.",
     "comparisons: run by both. current is the new job's settings. retained is one entry per finished recording the job leaves as it is, with the settings on record for it. A setting left out or empty is not on record. expected is the earlier values that differ, by setting.",
     "model_paths: the weights file's name is what is on record. The form runs both styles of path, since it does not know which system the server is on. The server runs the style of the system it is on, which is also the one fisheye writes the record with.",
+    "quoted_paths and quoted_model_paths: run by both. A path pasted with quotes or spaces around it is read without them (unquote_path in fisheye_ui/validation.py, unquotePath in existingResultsUtils.js), so a pasted weights path is the same model to the form as to the server.",
     "form_only: run by the form's tests alone. The server is sent one weights value, already chosen, and never an offset that is not a number. A distanceOffset of {\"field\": \"empty\"} or {\"field\": \"NaN\"} stands for the offset field while it holds no number."
   ],
   "comparisons": [
@@ -76,6 +77,24 @@
     { "name": "fish.pt", "posix": "/models/fish.pt", "windows": "C:\\models\\fish.pt" },
     { "name": "fish.pt", "posix": "weights/fish.pt", "windows": "weights\\fish.pt" },
     { "name": "fish.pt", "posix": "fish.pt", "windows": "fish.pt" }
+  ],
+  "quoted_paths": [
+    { "typed": "\"C:\\models\\fish.pt\"", "path": "C:\\models\\fish.pt" },
+    { "typed": "'/models/fish.pt'", "path": "/models/fish.pt" },
+    { "typed": "\"\"\"/models/fish.pt\"\"\"", "path": "/models/fish.pt" },
+    { "typed": "  \"/models/my fish.pt\" \t\r\n", "path": "/models/my fish.pt" },
+    { "typed": "\" /models/fish.pt \"", "path": "/models/fish.pt" },
+    { "typed": "/models/fish.pt\"", "path": "/models/fish.pt" },
+    { "typed": "\"/models/fish.pt'", "path": "/models/fish.pt" },
+    { "typed": "/models/Bob's \"best\"/fish.pt", "path": "/models/Bob's \"best\"/fish.pt" },
+    { "typed": "/models/fish.pt", "path": "/models/fish.pt" },
+    { "typed": "\"\"", "path": "" },
+    { "typed": "", "path": "" }
+  ],
+  "quoted_model_paths": [
+    { "name": "fish.pt", "posix": "\"/models/fish.pt\"", "windows": "\"C:\\models\\fish.pt\"" },
+    { "name": "fish.pt", "posix": " '/models/fish.pt' ", "windows": " 'C:\\models\\fish.pt' " },
+    { "name": "fish.pt", "posix": "/models/fish.pt\"", "windows": "C:\\models\\fish.pt\"" }
   ],
   "form_only": [
     {

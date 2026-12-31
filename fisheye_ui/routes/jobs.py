@@ -30,6 +30,7 @@ from fisheye_ui.validation import (
     WeightsPathError,
     fisheye_project_root,
     resolve_custom_weights,
+    unquote_path,
 )
 from fisheye_ui.schemas import (
     FolderCheckResponse,
@@ -276,8 +277,16 @@ def check_results_folder(input_path: str = "", output_dir: Optional[str] = None)
     _prepare_job). Anything that cannot be read answers as an empty folder;
     Start is where problems are reported.
 
+    The paths are read as Start reads them (see JobCreateRequest): a path
+    pasted with quotes around it, as Windows' "Copy as path" gives, is the
+    same folder here as there. Otherwise the form would say nothing about
+    a folder that Start goes on to use.
+
     Registered before /{job_id}, like /active. Sync def: it reads a folder.
     """
+    input_path = unquote_path(input_path)
+    # Only whitespace or quotes means "use the default", as for a job.
+    output_dir = unquote_path(output_dir) if output_dir else None
     if not input_path:
         return FolderCheckResponse()
     try:

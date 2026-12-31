@@ -226,6 +226,18 @@ export function settingsDifferences(known, current) {
   return differences
 }
 
+// A path without the whitespace or quotes around it. Windows' "Copy as
+// path" wraps a path in double quotes, and a partial paste can leave one
+// behind, so they are taken off even when unpaired.
+//
+// This is unquote_path in fisheye_ui/validation.py written a second time:
+// the server reads every path of a job this way, so the form has to as
+// well to know a pasted weights file by the same name. Both are tested
+// against quoted_paths in tests/fixtures/settings_comparison.json.
+export function unquotePath(path) {
+  return String(path ?? '').replace(/^[ \t\r\n"']+|[ \t\r\n"']+$/g, '')
+}
+
 // The last part of a path, whichever way its slashes lean: the form does
 // not know which system the server is on.
 export function weightsFileName(path) {
@@ -238,9 +250,10 @@ export function weightsFileName(path) {
 // fisheye_ui/routes/jobs.py). Null for one there is nothing to compare for
 // yet.
 export function formSettings({ customWeightsPath, modelWeights, upstreamDirection, distanceOffset }) {
-  // As the job is sent (buildRequest in SubmitForm.jsx): a custom weights
-  // file, if one is given, in place of the model chosen from the list.
-  const weights = String(customWeightsPath ?? '').trim() || modelWeights
+  // As the job is sent (buildRequest in SubmitForm.jsx) and then read by
+  // the server: a custom weights file, if one is given, in place of the
+  // model chosen from the list, without any quotes it was pasted with.
+  const weights = unquotePath(String(customWeightsPath ?? '').trim()) || modelWeights
   return {
     upstream_direction: upstreamDirection || null,
     // The record keeps the weights file's name, not its path.
