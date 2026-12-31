@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import structlog
 from fisheye.common.system import generate_job_id
+from fisheye.processed_files import count_crossings
 from omegaconf import DictConfig, OmegaConf
 
 from fisheye_ui import __version__, telemetry_upload
@@ -1332,7 +1333,8 @@ def explain_nothing_processed(
 
 
 def _is_missing(value: Any) -> bool:
-    """None or NaN: how a crossing row marks "no fish" in its ID/Dir."""
+    """None or NaN: a name or file index that a crossing row does not have.
+    Which rows are crossings is fisheye's to say (count_crossings)."""
     return value is None or (isinstance(value, float) and value != value)
 
 
@@ -1353,8 +1355,9 @@ def summarize_results(results: Any) -> List[Dict]:
     an empty list if it failed. So a file that failed contributes no row
     here, and an empty result means nothing was processed.
 
-    The counting follows fisheye's SummaryCSVExporter exactly, so this table
-    and the optional summary CSV always agree:
+    The counting is fisheye's own (count_crossings), the rule the results
+    folder's record file and summary CSV take their counts from, so this
+    table cannot come to disagree with them:
 
     - a fish (track ID) counts once per file: upstream if it crossed
       upstream more often than downstream, downstream if the reverse, and
@@ -1362,11 +1365,11 @@ def summarize_results(results: Any) -> List[Dict]:
     - net is upstream minus downstream;
     - every processed file gets a row, including one with no fish.
 
-    Like the exporter, files are keyed by Source.Name (the file name),
-    so submission rejects duplicate filenames before starting a batch.
+    Files are keyed by Source.Name (the file name), so submission rejects
+    duplicate filenames before starting a batch.
     """
     file_index: Dict[str, Any] = {}
-    crossings: Dict[str, Dict[Any, Dict[str, int]]] = {}
+    crossings: Dict[str, List[Dict]] = {}
 
     for file_rows in results or []:
         for row in file_rows or []:
@@ -1377,19 +1380,12 @@ def summarize_results(results: Any) -> List[Dict]:
                 continue
             if name not in file_index:
                 file_index[name] = row.get("file_index")
-                crossings[name] = {}
-            track_id, direction = row.get("ID"), row.get("Dir")
-            if _is_missing(track_id) or _is_missing(direction):
-                continue
-            per_track = crossings[name].setdefault(track_id, {"Up": 0, "Down": 0})
-            if direction in per_track:
-                per_track[direction] += 1
+                crossings[name] = []
+            crossings[name].append(row)
 
     summary = []
     for name, index in file_index.items():
-        tracks = crossings[name].values()
-        up = sum(1 for t in tracks if t["Up"] > t["Down"])
-        down = sum(1 for t in tracks if t["Down"] > t["Up"])
+        up, down = count_crossings(crossings[name])
         summary.append(
             {
                 "Source.Name": str(name),

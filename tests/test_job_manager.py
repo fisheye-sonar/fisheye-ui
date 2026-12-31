@@ -165,6 +165,63 @@ class TestSummarizeResults:
         rows = [_crossing("clip.aris", 0, float("nan"), "Up")]
         assert summarize_results([rows])[0]["absolute_up"] == 0
 
+    def test_the_counting_is_fisheyes_own(self):
+        """Each recording's rows go to the function the record file's
+        counts come from, so the two cannot come to disagree."""
+        from fisheye.processed_files import count_crossings
+
+        for rows, summary in zip(
+            [rows for rows in _SAMPLE_RESULTS if rows],
+            summarize_results(_SAMPLE_RESULTS),
+        ):
+            up, down = count_crossings(rows)
+            assert (summary["absolute_up"], summary["absolute_down"]) == (up, down)
+            assert summary["net_count"] == up - down
+
+    @pytest.mark.parametrize("missing", [None, float("nan"), "", "nan", "<NA>", "None"])
+    def test_a_row_without_an_id_or_a_direction_is_not_a_crossing(self, missing):
+        """What fisheye takes for missing, text included: a row read back
+        from a CSV says "nan", not NaN."""
+        rows = [
+            _crossing("clip.aris", 0, missing, "Up"),
+            _crossing("clip.aris", 0, 1, missing),
+            _crossing("clip.aris", 0, 2, "Down"),
+        ]
+        assert summarize_results([rows]) == [
+            {
+                "Source.Name": "clip.aris",
+                "file_index": 0,
+                "absolute_up": 0,
+                "absolute_down": 1,
+                "net_count": -1,
+            }
+        ]
+
+    def test_a_direction_that_is_neither_up_nor_down_is_not_counted(self):
+        rows = [_crossing("clip.aris", 0, 1, "Sideways")]
+        (row,) = summarize_results([rows])
+        assert (row["absolute_up"], row["absolute_down"]) == (0, 0)
+
+    def test_an_id_as_a_number_and_as_text_is_one_fish(self):
+        """Fish 7 went up, and "7" came back: one fish that ended where it
+        began, counted in neither direction."""
+        rows = [
+            _crossing("clip.aris", 0, 7, "Up"),
+            _crossing("clip.aris", 0, "7", "Down"),
+        ]
+        (row,) = summarize_results([rows])
+        assert (row["absolute_up"], row["absolute_down"], row["net_count"]) == (0, 0, 0)
+
+    def test_the_same_id_in_two_recordings_is_two_fish(self):
+        results = [
+            [_crossing("clipA.aris", 0, 1, "Up")],
+            [_crossing("clipB.aris", 1, 1, "Down")],
+        ]
+        assert [
+            (row["Source.Name"], row["absolute_up"], row["absolute_down"])
+            for row in summarize_results(results)
+        ] == [("clipA.aris", 1, 0), ("clipB.aris", 0, 1)]
+
 
 class TestCancelJob:
     def test_unknown_job_id_returns_false(self):
