@@ -88,6 +88,20 @@ def _job_body(input_path, **overrides):
     return body
 
 
+def _assert_named_for_about_the_same_time(made, suggested, seconds=5):
+    """made is the folder a job was given, suggested the one an earlier
+    request offered. A new folder is named for the second its own request
+    arrives in, so the two names can differ when the clock ticks over
+    between the requests: the same parent, and names a few seconds apart
+    at most."""
+    made, suggested = Path(made), Path(suggested)
+    assert made.parent == suggested.parent
+    made_at, suggested_at = (
+        datetime.strptime(folder.name, "%Y%m%d_%H%M%S") for folder in (made, suggested)
+    )
+    assert abs((made_at - suggested_at).total_seconds()) <= seconds
+
+
 class TestCreateJob:
     @pytest.fixture(autouse=True)
     def finish_workers(self, isolated_dirs, clean_job_registry):
@@ -257,7 +271,7 @@ class TestCreateJob:
 
         res = client.post("/jobs", json=_job_body(input_file, confirm_rerun=True))
         assert res.status_code == 201
-        assert res.json()["output_dir"] == suggested
+        _assert_named_for_about_the_same_time(res.json()["output_dir"], suggested)
 
     @pytest.fixture
     def partly_done(self, tmp_path, monkeypatch):
@@ -761,7 +775,7 @@ class TestCreateJob:
         )
 
         assert res.status_code == 201
-        assert res.json()["output_dir"] == suggested
+        _assert_named_for_about_the_same_time(res.json()["output_dir"], suggested)
         assert Path(suggested).parent == partly_done[1]
         config = job_manager.get_job(res.json()["id"]).config
         assert config["existing_results"] == "skip"
