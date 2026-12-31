@@ -210,10 +210,11 @@ describe('the settings warning', () => {
       },
       {
         setting: 'distance_offset',
-        title: 'Distance offset differs.',
+        // The name the form gives the field.
+        title: 'Mark offset differs.',
         text:
           'This job uses 1.5 m. Recordings this job leaves unchanged use 0.0 m. ' +
-          'Marks in this folder will be placed at different distances from the fish.',
+          'Fish markers may appear at different distances from the detected fish.',
       },
     ])
   })
@@ -600,7 +601,7 @@ describe('the check of the results folder before Start', () => {
         'Upstream direction differs.',
         'Model differs.',
       ])
-      expect(titles(check, { ...form, distanceOffset: 1.5 })).toEqual(['Distance offset differs.'])
+      expect(titles(check, { ...form, distanceOffset: 1.5 })).toEqual(['Mark offset differs.'])
       expect(titles(check, { ...form, distanceOffset: NaN })).toEqual([])
     })
 

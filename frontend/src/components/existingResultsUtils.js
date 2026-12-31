@@ -159,9 +159,10 @@ const SETTING_WORDS = {
     label: 'Model',
     effect: 'The folder total will combine counts made by different models.',
   },
+  // Named as on the form. It moves the marks and leaves the counts alone.
   distance_offset: {
-    label: 'Distance offset',
-    effect: 'Marks in this folder will be placed at different distances from the fish.',
+    label: 'Mark offset',
+    effect: 'Fish markers may appear at different distances from the detected fish.',
   },
 }
 

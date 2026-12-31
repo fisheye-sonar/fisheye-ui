@@ -226,7 +226,7 @@ Things to know:
   recordings. If you tick an export they lack, only the remaining recordings
   get it. Use **Overwrite** or **Save to a new folder** to redo them.
 - If a job would leave recordings in the folder that were counted with a
-  different model, upstream direction or distance offset, FishEye says so
+  different model, upstream direction or mark offset, FishEye says so
   before the job starts. In this dialog the warning is shown for **Process
   remaining files** and for **Overwrite**. If none of the recordings you
   selected is finished, there is no dialog, and the warning is on the form
