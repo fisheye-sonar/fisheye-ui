@@ -582,6 +582,63 @@ class TestCreateJob:
         )
         assert check.status_code == 200 and check.json()["input_finished"] == 0
 
+    @pytest.mark.skipif(
+        os.name == "nt" or os.geteuid() == 0,
+        reason="needs POSIX permissions and a non-root user",
+    )
+    def test_a_folder_without_permission_is_not_said_to_be_in_use(
+        self, client, partly_done
+    ):
+        """Its lock file cannot be read either. That is not another job
+        holding the folder: there is no job to wait for and no lock file
+        to delete."""
+        recordings, results = partly_done
+        results.chmod(0)
+        try:
+            res = client.post("/jobs", json=self._body(partly_done))
+        finally:
+            results.chmod(0o700)
+
+        assert res.status_code == 423
+        detail = res.json()["detail"]
+        assert "could not read the results folder" in detail
+        assert "Permission denied" in detail
+        assert "Another FishEye job" not in detail
+        assert LOCK_FILE_NAME not in detail
+        assert job_manager._jobs == {}
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="needs a path through a file to be an error"
+    )
+    def test_a_results_folder_under_a_file_is_not_said_to_be_in_use(
+        self, client, partly_done, tmp_path
+    ):
+        (tmp_path / "notes.txt").write_text("not a folder")
+        body = self._body(partly_done)
+        body["output_dir"] = str(tmp_path / "notes.txt" / "results")
+
+        res = client.post("/jobs", json=body)
+
+        assert res.status_code == 423
+        detail = res.json()["detail"]
+        assert "could not read the results folder" in detail
+        assert "Another FishEye job" not in detail
+        assert job_manager._jobs == {}
+
+    def test_a_lock_file_that_cannot_be_made_out_still_means_in_use(
+        self, client, partly_done
+    ):
+        """In a folder that can be read, a lock file is somebody's even
+        when it does not say whose: it may be being written this moment."""
+        recordings, results = partly_done
+        (results / LOCK_FILE_NAME).write_text("")
+
+        res = client.post("/jobs", json=self._body(partly_done))
+
+        assert res.status_code == 423
+        assert "Another FishEye job is writing to" in res.json()["detail"]
+        assert job_manager._jobs == {}
+
     def test_process_remaining_is_not_offered_when_nothing_remains(
         self, client, partly_done
     ):

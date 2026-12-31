@@ -18,6 +18,7 @@ from fisheye.processed_files import (
     FolderScan,
     ResultsFolderBusy,
     ResultsFolderNeedsAttention,
+    ResultsFolderUnreadable,
     describe_busy,
     lock_holder,
     recover_folder,
@@ -233,13 +234,42 @@ class ExistingResults:
 
 
 class ResultsFolderUnusable(ValueError):
-    """The results folder cannot be written to now: another job has it, or
-    an interrupted job left it needing attention. The message says which."""
+    """The results folder cannot be used now: it cannot be read, another
+    job has it, or an interrupted job left it needing attention. The
+    message says which."""
+
+
+def _refuse_unreadable(output_dir: Path) -> None:
+    """Say so if the results folder is there and cannot be listed.
+
+    Asked before anything is made of the folder's lock file. In a folder
+    that cannot be read the lock file cannot be read either, and that looks
+    the same as a lock another job holds: the user would be told to wait
+    for a job that is not running, or to delete a lock file that is not
+    there.
+    """
+    try:
+        with os.scandir(output_dir):
+            return
+    except FileNotFoundError:
+        # Not made yet: the job makes it.
+        return
+    except OSError:
+        pass
+    try:
+        # For the message only. fisheye words it, and gives the same one
+        # when a job comes to read the folder.
+        scan_folder(output_dir)
+    except ResultsFolderUnreadable as e:
+        raise ResultsFolderUnusable(str(e)) from e
 
 
 def settle_results_folder(output_dir: Path, *, queued_behind_own: bool = False) -> None:
     """Make a results folder ready to be read for a new job, or say why it
     cannot be used.
+
+    A folder that is there and cannot be read is refused first, with that
+    as the reason.
 
     Only one job at a time may write to a results folder, the command line
     included, so a job is told before it starts that another has it. A job
@@ -251,6 +281,7 @@ def settle_results_folder(output_dir: Path, *, queued_behind_own: bool = False) 
     here, before the folder is read, so that what the user is shown is what
     the folder really holds. Nothing else is written.
     """
+    _refuse_unreadable(output_dir)
     holder = lock_holder(output_dir)
     if holder is not None:
         own = holder.get("pid") == os.getpid()
