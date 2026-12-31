@@ -763,9 +763,11 @@ class TestExplainNothingProcessed:
 
         assert error_type == "AllFilesSkipped"
         assert message == (
-            f"Nothing was processed. All 3 files already have results in {out}, "
-            "so FishEye skipped them. To process them again, start the job "
-            "again and choose to save to a new folder or to overwrite."
+            f"Nothing was processed. All 3 recordings are already finished in {out}, "
+            "so FishEye skipped them. A recording stays finished even if its "
+            "result files have since been moved or deleted. To process them "
+            "again, start the job again and choose Overwrite or Save to a new "
+            "folder."
         )
 
     def test_the_one_file_already_processed(self, tmp_path):
@@ -777,7 +779,7 @@ class TestExplainNothingProcessed:
 
         assert error_type == "AllFilesSkipped"
         assert message.startswith(
-            f"Nothing was processed. clipA.aris already has results in {tmp_path}"
+            f"Nothing was processed. clipA.aris is already finished in {tmp_path}"
         )
         assert "skipped it" in message
 
@@ -928,7 +930,7 @@ class TestNothingProcessedEndToEnd:
 
         assert job.status == JobStatus.FAILED
         assert job.error_type == "AllFilesSkipped"
-        assert "clipA.aris already has results" in job.error
+        assert "clipA.aris is already finished" in job.error
 
     def test_failure_reasons_never_reach_the_telemetry_payload(
         self, tmp_path, monkeypatch

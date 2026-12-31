@@ -461,6 +461,39 @@ class TestCreateJob:
         assert (results / JOURNAL_FILE_NAME).exists()
         assert job_manager._jobs == {}
 
+    def test_a_folder_that_cannot_be_read_is_not_taken_for_an_empty_one(
+        self, client, partly_done, monkeypatch
+    ):
+        """A drive that has dropped out, or a folder without permission:
+        the job must not start and process again what is finished there."""
+        recordings, results = partly_done
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if Path(path) == results:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", scandir)
+
+        for choice in (None, "process_remaining", "overwrite"):
+            body = self._body(partly_done)
+            if choice:
+                body["existing_results"] = choice
+            res = client.post("/jobs", json=body)
+            # Not 409, which would open the dialog, and not a job.
+            assert res.status_code == 423
+            assert "could not read the results folder" in res.json()["detail"]
+            assert "Permission denied" in res.json()["detail"]
+        assert job_manager._jobs == {}
+        # The form's own look at the folder says nothing, as for anything
+        # it cannot read: Start is where the problem is reported.
+        check = client.get(
+            "/jobs/folder-check",
+            params={"input_path": str(recordings), "output_dir": str(results)},
+        )
+        assert check.status_code == 200 and check.json()["input_finished"] == 0
+
     def test_process_remaining_is_not_offered_when_nothing_remains(
         self, client, partly_done
     ):

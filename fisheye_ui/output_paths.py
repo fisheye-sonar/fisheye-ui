@@ -302,18 +302,6 @@ def find_existing_results(
     )
 
 
-def has_existing_predictions(
-    input_path: Path, output_dir: Path, *, export_options: Optional[List[str]] = None
-) -> bool:
-    """Whether any of the input recordings is already finished in the
-    results folder. See find_existing_results."""
-    return bool(
-        find_existing_results(
-            input_path, output_dir, export_options=export_options
-        ).finished
-    )
-
-
 # The settings a results folder should not mix without the user knowing:
 # (name in the job's record file, name shown to the user).
 _COMPARED_SETTINGS = ("model", "upstream_direction", "distance_offset")

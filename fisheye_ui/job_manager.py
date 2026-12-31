@@ -1307,15 +1307,20 @@ def explain_nothing_processed(
     if found is not None and not found.remaining:
         count = len(found.already_processed)
         where = output_dir or "the folder they are in"
+        it = "it" if count == 1 else "them"
         if count == 1:
-            subject = f"{found.already_processed[0].name} already has results"
+            subject = f"{found.already_processed[0].name} is already finished"
         else:
-            subject = f"All {count} files already have results"
+            subject = f"All {count} recordings are already finished"
+        # "Finished", not "has results": FishEye goes by its record of what
+        # it has counted, so the files themselves may have been moved or
+        # deleted since. Say so, or the folder looks empty and the message
+        # wrong.
         return (
             f"Nothing was processed. {subject} in {where}, so FishEye skipped "
-            f"{'it' if count == 1 else 'them'}. To process "
-            f"{'it' if count == 1 else 'them'} again, start the job again and "
-            "choose to save to a new folder or to overwrite.",
+            f"{it}. A recording stays finished even if its result files have "
+            f"since been moved or deleted. To process {it} again, start the "
+            "job again and choose Overwrite or Save to a new folder.",
             "AllFilesSkipped",
         )
 

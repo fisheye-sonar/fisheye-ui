@@ -148,11 +148,11 @@ counts, while the rest of the batch continues normally.
 
 ## FishEye found existing results
 
-If some of the recordings you chose already have results in the results folder,
+If some of the recordings you chose are already finished in the results folder,
 FishEye asks what to do when you press **Run inference**:
 
-- **Process remaining files** processes only the recordings without results and
-  adds them to the same folder. Recordings that are already finished are left
+- **Process remaining files** processes only the recordings that are not
+  finished and adds them to the same folder. Recordings that are already finished are left
   exactly as they are. This is how to carry on with a job that stopped early,
   or to add new recordings to a folder you have used before. It is not offered
   when every recording is already finished.
@@ -197,12 +197,25 @@ Things to know:
   to replace it failed, for example during an **Overwrite**. Its earlier
   result is still in the folder and still counts, so **Process remaining
   files** skips it. Choose **Overwrite** again to redo it.
+- A finished recording stays finished if its result files are later moved or
+  deleted. FishEye goes by its record of what it has counted, the file
+  `fisheye_processed_files.csv` in the results folder, not by which result
+  files are there. So **Process remaining files** still skips that recording,
+  and a job that finds every recording finished processes nothing. To make
+  the files again, choose **Overwrite** or **Save to a new folder**.
 - FishEye knows a recording by its file name. A different recording with the
   same name as one already finished in the folder is taken for that one:
   **Process remaining files** skips it, and **Overwrite** replaces the other
   recording's results with its own. Give it a results folder of its own. This
   includes two recordings whose names differ only in `.aris` and `.ddf` (see
   "Two recordings would share a result name" above).
+- If a result file is open in another program when FishEye comes to replace
+  it, for example a Fish Count File open in ARISFish during an **Overwrite**,
+  Windows will not let it be moved. FishEye tries the save again a few times
+  without processing the recording again. If the file is still open, the
+  recording is reported as not processed and the message names the file. Its
+  earlier results are left exactly as they were. Close the file, then select
+  that recording alone and choose **Overwrite**.
 - FishEye never writes over a file it cannot tell is one of its own results. A
   MOT file is named after its recording alone, such as `clip1.txt`, so notes
   saved under that name stop FishEye saving that recording when MOT is ticked.
@@ -227,6 +240,19 @@ Things to know:
   totals.
 - An Echotastic file that may hold an analyst's marks is never moved or
   replaced, whichever option you choose. FishEye says when it has kept one.
+
+## FishEye could not read the results folder
+
+If the results folder is there but cannot be opened, for example because its
+drive has disconnected or you do not have permission, FishEye says so and does
+not start the job. It does not treat the folder as empty, because it would then
+process again every recording already finished there. Reconnect the drive or
+choose a different results folder, and start the job again.
+
+If this happens at the end of a job, the recordings the job finished are saved
+and on record, but the summary CSV is not written, and the job page lists it as
+a file that could not be saved. The Results page then shows only that job's
+counts, with a note that the rest of the folder was not read.
 
 ## Another job is writing to this folder
 

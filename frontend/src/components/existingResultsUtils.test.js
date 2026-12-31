@@ -3,6 +3,8 @@ import {
   choiceOptions,
   confirmedRequest,
   describeFinished,
+  dialogTitle,
+  finishedNote,
   inlineUnknownCountsWarning,
   isOverwriteConfirmed,
   loadFolderCheck,
@@ -18,7 +20,7 @@ import {
 } from './existingResultsUtils'
 
 const DETAIL = {
-  message: 'Some files at this location already have results.',
+  message: 'Some recordings are already finished in this folder.',
   existing_output_dir: '/data/results',
   suggested_output_dir: '/data/results/20261227_090000',
   finished: 2,
@@ -71,20 +73,48 @@ describe('readExistingResults', () => {
 describe('describeFinished', () => {
   it('says how many are finished and how many remain', () => {
     expect(describeFinished({ finished: 2, remaining: 3, total: 5 })).toBe(
-      '2 of 5 recordings already have results in this folder. 3 remain.'
+      '2 of 5 recordings are already finished in this folder. 3 remain.'
     )
     expect(describeFinished({ finished: 1, remaining: 1, total: 2 })).toBe(
-      '1 of 2 recordings already has results in this folder. 1 remains.'
+      '1 of 2 recordings is already finished in this folder. 1 remains.'
     )
   })
 
   it('says when every recording is finished', () => {
     expect(describeFinished({ finished: 1200, remaining: 0, total: 1200 })).toBe(
-      `All ${(1200).toLocaleString()} recordings already have results in this folder.`
+      `All ${(1200).toLocaleString()} recordings are already finished in this folder.`
     )
     expect(describeFinished({ finished: 1, remaining: 0, total: 1 })).toBe(
-      'This recording already has results in this folder.'
+      'This recording is already finished in this folder.'
     )
+  })
+})
+
+describe('finishedNote', () => {
+  it('says a finished recording stays finished without its files, and how to make them again', () => {
+    expect(finishedNote(readExistingResults(DETAIL))).toBe(
+      'A recording stays finished even if its result files have since been moved or deleted, and Process remaining files skips it. ' +
+        'To make its files again, choose Overwrite or Save to a new folder.'
+    )
+  })
+
+  it('does not mention process remaining when it is not offered', () => {
+    const found = readExistingResults({ ...DETAIL, finished: 5, remaining: 0, choices: ['new_folder', 'overwrite'], default_choice: 'new_folder' })
+    expect(finishedNote(found)).toBe(
+      'A recording stays finished even if its result files have since been moved or deleted. ' +
+        'To make its files again, choose Overwrite or Save to a new folder.'
+    )
+  })
+
+  it('never says the files are there', () => {
+    const found = readExistingResults(DETAIL)
+    const shown = [dialogTitle(found), describeFinished(found), finishedNote(found), ...choiceOptions(found).map(option => option.description)].join(' ')
+    expect(shown).not.toMatch(/ha(s|ve) results|without results|results? (already )?exists?/i)
+  })
+
+  it('titles the dialog by the recordings, one or many', () => {
+    expect(dialogTitle({ total: 1 })).toBe('Recording already finished')
+    expect(dialogTitle({ total: 5 })).toBe('Recordings already finished')
   })
 })
 
@@ -98,11 +128,11 @@ describe('choiceOptions', () => {
   it('says finished recordings are left alone and get no new export types', () => {
     const [remaining] = choiceOptions(readExistingResults(DETAIL))
     expect(remaining.description).toBe(
-      'Process the 3 recordings without results, into this folder. The 2 finished recordings are left as they are and will not get any export types they lack.'
+      'Process the 3 recordings not yet finished, into this folder. The 2 finished recordings are left as they are and will not get any export types they lack.'
     )
     const [one] = choiceOptions(readExistingResults({ ...DETAIL, finished: 1, remaining: 1 }))
     expect(one.description).toBe(
-      'Process the 1 recording without results, into this folder. The finished recording is left as it is and will not get any export types it lacks.'
+      'Process the 1 recording not yet finished, into this folder. The finished recording is left as it is and will not get any export types it lacks.'
     )
   })
 
@@ -157,7 +187,7 @@ describe('the settings warning', () => {
 describe('the overwrite popup', () => {
   it('says how many recordings are redone and that nothing is deleted', () => {
     expect(overwriteLines({ finished: 2, remaining: 0 })).toEqual([
-      '2 recordings in this folder already have results and will be processed again.',
+      '2 recordings in this folder are already finished and will be processed again.',
       'The old results are moved to a subfolder named "replaced" followed by the date and time, as each new result is written. Nothing is deleted.',
       'Every earlier export of a recording is moved, including the kinds not ticked for this job. The folder is left with only what this job writes.',
     ])
@@ -165,8 +195,8 @@ describe('the overwrite popup', () => {
 
   it('mentions the recordings that have no results yet', () => {
     expect(overwriteLines({ finished: 1, remaining: 3 })).toEqual([
-      '1 recording in this folder already has results and will be processed again.',
-      'The 3 recordings without results will be processed too.',
+      '1 recording in this folder is already finished and will be processed again.',
+      'The 3 recordings not yet finished will be processed too.',
       'The old results are moved to a subfolder named "replaced" followed by the date and time, as each new result is written. Nothing is deleted.',
       'Every earlier export of a recording is moved, including the kinds not ticked for this job. The folder is left with only what this job writes.',
     ])

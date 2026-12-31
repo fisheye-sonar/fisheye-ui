@@ -133,10 +133,9 @@ export default function SubmitForm({ onJobCreated }) {
   const [submitting, setSubmitting] = useState(false)
   const [picking, setPicking] = useState(null)
   // Set when the backend reports that some of the input recordings are
-  // already finished in the results folder (409): what it found, for the
-  // dialog that asks what to do about them.
-  // What the server found in the results folder, with the request it was
-  // found for ({ found, request, asked }), while the dialog is open.
+  // already finished in the results folder (409), while the dialog that
+  // asks what to do about them is open: what the server found, with the
+  // request it was found for ({ found, request, asked }).
   const [existingResults, setExistingResults] = useState(null)
   // What the results folder already holds, asked whenever the input or the
   // results folder changes. Only used to warn, before Start, about
@@ -812,7 +811,8 @@ export default function SubmitForm({ onJobCreated }) {
           key={existingResults.asked}
           found={existingResults.found}
           submitting={submitting}
-          onCancel={() => setExistingResults(null)}
+          // Not once the answer has been sent: the job would still start.
+          onCancel={() => { if (!submitting) setExistingResults(null) }}
           onStart={choice => submitJob(choice)}
         />
       )}

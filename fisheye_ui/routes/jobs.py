@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
+from fisheye.processed_files import ResultsFolderUnreadable
 
 from fisheye_ui import usage
 from fisheye_ui.enums import JobStatus
@@ -131,6 +132,11 @@ def _prepare_job(request: JobCreateRequest) -> dict:
         )
     except OutputNameConflict as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except ResultsFolderUnreadable as e:
+        # The folder is there but cannot be listed. Not taken for an empty
+        # one: the job would process again what is finished in it. fisheye
+        # words the message for the user.
+        raise HTTPException(status_code=423, detail=str(e))
 
     if not found.finished and wants_new_folder:
         # The user was told that nothing in this folder would be touched
@@ -152,7 +158,7 @@ def _prepare_job(request: JobCreateRequest) -> dict:
             raise HTTPException(
                 status_code=409,
                 detail={
-                    "message": "Some files at this location already have results.",
+                    "message": "Some recordings are already finished in this folder.",
                     "existing_output_dir": str(output_dir),
                     "suggested_output_dir": str(suggested_output_dir),
                     "finished": len(found.finished),
@@ -172,7 +178,7 @@ def _prepare_job(request: JobCreateRequest) -> dict:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "Every recording here already has results, so there is "
+                    "Every recording here is already finished, so there is "
                     "nothing left to process. Save to a new folder or "
                     "overwrite the existing results instead."
                 ),

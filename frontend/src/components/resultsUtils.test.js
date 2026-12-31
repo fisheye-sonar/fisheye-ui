@@ -18,12 +18,12 @@ import {
   describeRecordingExports,
   describeRun,
   folderRuns,
+  folderUnavailableNote,
   keptEchotasticNote,
   findSummaryFile,
   formatRunTime,
   loadFolderResults,
   otherRunRecordings,
-  otherRuns,
   showsFolderSection,
   unknownCountsNote,
   interruptedCountsNote,
@@ -966,10 +966,22 @@ describe('the whole results folder', () => {
     expect(dropped.error).toMatch(/could not reach the FishEye server/)
   })
 
-  it('picks out the recordings and runs that are not this job\'s', () => {
+  it('picks out the recordings that are not this job\'s', () => {
     expect(otherRunRecordings(FOLDER).map(recording => recording.name)).toEqual(['a.aris', 'old.aris'])
-    expect(otherRuns(FOLDER).map(run => run.job_id)).toEqual(['earlier', ''])
     expect(otherRunRecordings(null)).toEqual([])
+  })
+
+  it('says when only this job\'s counts can be shown', () => {
+    expect(folderUnavailableNote({ folder: { ...FOLDER, snapshot: true } })).toBeNull()
+    expect(folderUnavailableNote(null)).toBeNull()
+    // The request failed: the reason is passed on.
+    expect(folderUnavailableNote({ error: 'boom' })).toBe(
+      'The rest of the results folder could not be shown, so the counts above are this job\'s alone. boom'
+    )
+    // The engine could not read the folder as the job ended.
+    expect(folderUnavailableNote({ folder: { ...FOLDER, snapshot: false } })).toMatch(
+      /was not read when this job ended.*this job's alone/
+    )
   })
 
   it('has a section only when the folder holds more than this job counted', () => {
@@ -994,7 +1006,7 @@ describe('the whole results folder', () => {
   })
 
   it('describes each other run by when it started and what it exported', () => {
-    const [earlier, unknown] = otherRuns(FOLDER)
+    const [earlier, unknown] = folderRuns(FOLDER)
     expect(describeRun(earlier, format)).toBe('Run started 2026-12-20T17:00 · 1 recording · FC file, Detailed CSV')
     expect(describeRun(unknown, format)).toBe('An earlier run, time not recorded · 1 recording · FC file')
     expect(describeRun({ job_id: 'x', job_started_at: '', recordings: 12, exports: [] }, format)).toBe(

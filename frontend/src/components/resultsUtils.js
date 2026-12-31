@@ -570,10 +570,6 @@ export function describeRun(run, format) {
   return parts.join(' · ')
 }
 
-export function otherRuns(folder) {
-  return (folder?.runs ?? []).filter(run => !run.this_job)
-}
-
 // Every run with recordings in the folder, this job's last.
 export function folderRuns(folder) {
   const runs = folder?.runs ?? []
@@ -602,6 +598,22 @@ export function keptEchotasticNote(folder, thisJob) {
   return thisJob
     ? `${which} ${one ? 'was' : 'were'} kept as ${one ? 'it was' : 'they were'}, because ${one ? 'it' : 'they'} may hold an analyst's marks. This job did not move or replace ${one ? 'it' : 'them'}, so ${one ? 'it is' : 'they are'} not among this job's files.`
     : `${which} ${one ? 'was' : 'were'} kept by an earlier run, because ${one ? 'it' : 'they'} may hold an analyst's marks.`
+}
+
+// Says when the page has only this job's counts to show because what else
+// the results folder holds is not known, or null. `loaded` is what
+// loadFolderResults gave: { error } when the request failed, and a folder
+// with `snapshot` false when the folder was not read as the job ended.
+// Either way the counts on the page are right; they are just not the
+// whole folder's.
+export function folderUnavailableNote(loaded) {
+  if (loaded?.error) {
+    return `The rest of the results folder could not be shown, so the counts above are this job's alone. ${loaded.error}`
+  }
+  if (loaded?.folder?.snapshot === false) {
+    return 'The rest of the results folder was not read when this job ended, so the counts above are this job\'s alone. The folder may hold recordings from other runs.'
+  }
+  return null
 }
 
 // Says when the folder total is not of every recording, or null.

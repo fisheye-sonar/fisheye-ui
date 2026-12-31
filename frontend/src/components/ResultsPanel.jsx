@@ -18,6 +18,7 @@ import {
   labelForFile,
   LAST_SAVED_PROGRESS_NOTE,
   LEGACY_OUTPUTS_NOTE,
+  folderUnavailableNote,
   loadFolderResults,
   loadJob,
   loadOutputFiles,
@@ -189,10 +190,11 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
   // null while the files are being listed, then { files } or { error }.
   const [listing, setListing] = useState(null)
   const [listingAttempt, setListingAttempt] = useState(0)
-  // What else the results folder holds besides this job's recordings, or
-  // null: not loaded yet, or it could not be read. The page is complete
-  // without it, so a failure here is not shown.
-  const [folder, setFolder] = useState(null)
+  // What else the results folder holds besides this job's recordings:
+  // null until loaded, then { folder } or { error }. The job's own counts
+  // do not depend on it, so a failure here only adds a note under them.
+  const [folderLoad, setFolderLoad] = useState(null)
+  const folder = folderLoad?.folder ?? null
   const [expanded, setExpanded] = useState({})
   const [openClips, setOpenClips] = useState(() => new Set())
   const [filter, setFilter] = useState('')
@@ -252,9 +254,9 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
 
   useEffect(() => {
     let cancelled = false
-    setFolder(null)
+    setFolderLoad(null)
     loadFolderResults(jobId).then(result => {
-      if (!cancelled) setFolder(result.folder ?? null)
+      if (!cancelled) setFolderLoad(result)
     })
     return () => { cancelled = true }
   }, [jobId])
@@ -373,6 +375,7 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
     ? folderRecordings.filter(recording => recording.name.toLowerCase().includes(filterNeedle))
     : folderRecordings
   const folderNote = unknownCountsNote(folder)
+  const folderMissingNote = folderUnavailableNote(folderLoad)
   const keptNote = keptEchotasticNote(folder, true)
   const keptEarlierNote = keptEchotasticNote(folder, false)
 
@@ -457,6 +460,8 @@ export default function ResultsPanel({ jobId, terminalJob, onJobLoad }) {
               {keptNote}
             </p>
           )}
+
+          {results.length > 0 && folderMissingNote && <p className="text-xs text-gray-500">{folderMissingNote}</p>}
 
           {showsFolderSection(folder) && (
             <div>

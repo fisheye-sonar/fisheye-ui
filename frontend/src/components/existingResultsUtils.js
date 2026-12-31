@@ -77,11 +77,32 @@ export function countRecordings(count) {
   return count === 1 ? '1 recording' : `${count.toLocaleString()} recordings`
 }
 
+// The dialog's title. Like everything the dialog says, it speaks of
+// recordings that are "finished", not of results that "exist": FishEye goes
+// by its record of what it has counted, so a recording is still finished
+// if its files have been moved or deleted since (see finishedNote).
+export function dialogTitle({ total }) {
+  return total === 1 ? 'Recording already finished' : 'Recordings already finished'
+}
+
 // The line under the dialog's title: how much of the input is done.
 export function describeFinished({ finished, remaining, total }) {
-  if (total === 1) return 'This recording already has results in this folder.'
-  if (remaining === 0) return `All ${countRecordings(total)} already have results in this folder.`
-  return `${finished.toLocaleString()} of ${countRecordings(total)} already ${finished === 1 ? 'has' : 'have'} results in this folder. ${remaining.toLocaleString()} ${remaining === 1 ? 'remains' : 'remain'}.`
+  if (total === 1) return 'This recording is already finished in this folder.'
+  if (remaining === 0) return `All ${countRecordings(total)} are already finished in this folder.`
+  return `${finished.toLocaleString()} of ${countRecordings(total)} ${finished === 1 ? 'is' : 'are'} already finished in this folder. ${remaining.toLocaleString()} ${remaining === 1 ? 'remains' : 'remain'}.`
+}
+
+// What to do about a finished recording whose result files are no longer
+// in the folder. Always shown: the folder is not searched for each file
+// just to decide whether to say it.
+export function finishedNote(found) {
+  const skipped = found?.choices?.includes(PROCESS_REMAINING)
+    ? ', and Process remaining files skips it'
+    : ''
+  return (
+    `A recording stays finished even if its result files have since been moved or deleted${skipped}. ` +
+    'To make its files again, choose Overwrite or Save to a new folder.'
+  )
 }
 
 function everyRecording(total) {
@@ -98,7 +119,7 @@ export function choiceOptions(found) {
     [PROCESS_REMAINING]: {
       label: 'Process remaining files',
       description:
-        `Process the ${countRecordings(remaining)} without results, into this folder. ` +
+        `Process the ${countRecordings(remaining)} not yet finished, into this folder. ` +
         `The ${one ? 'finished recording is' : `${finished.toLocaleString()} finished recordings are`} left as ${one ? 'it is' : 'they are'} ` +
         `and will not get any export types ${one ? 'it lacks' : 'they lack'}.`,
     },
@@ -215,12 +236,12 @@ export function protectedEchotasticLine(found) {
 export function overwriteLines(found) {
   const { finished, remaining } = found
   const lines = [
-    `${countRecordings(finished)} in this folder already ${finished === 1 ? 'has' : 'have'} results and will be processed again.`,
+    `${countRecordings(finished)} in this folder ${finished === 1 ? 'is' : 'are'} already finished and will be processed again.`,
     'The old results are moved to a subfolder named "replaced" followed by the date and time, as each new result is written. Nothing is deleted.',
     'Every earlier export of a recording is moved, including the kinds not ticked for this job. The folder is left with only what this job writes.',
   ]
   if (remaining > 0) {
-    lines.splice(1, 0, `The ${countRecordings(remaining)} without results will be processed too.`)
+    lines.splice(1, 0, `The ${countRecordings(remaining)} not yet finished will be processed too.`)
   }
   const echotastic = protectedEchotasticLine(found)
   if (echotastic) lines.push(echotastic)

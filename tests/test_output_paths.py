@@ -9,21 +9,26 @@ from fisheye_ui.output_paths import (
     _engine_ignores,
     discover_inputs,
     find_existing_results,
-    has_existing_predictions,
     next_available_output_dir,
     reserve_new_output_dir,
     settings_differences,
 )
 
 
-class TestHasExistingPredictions:
+def _any_finished(input_path, output_dir):
+    """Whether any of the input recordings is already finished in the
+    results folder."""
+    return bool(find_existing_results(input_path, output_dir).finished)
+
+
+class TestAnyRecordingFinished:
     def test_false_when_no_marker_exists(self, tmp_path):
         input_file = tmp_path / "clip.aris"
         input_file.write_text("data")
         output_dir = tmp_path / "out"
         output_dir.mkdir()
 
-        assert has_existing_predictions(input_file, output_dir) is False
+        assert _any_finished(input_file, output_dir) is False
 
     def test_true_when_marker_exists_for_single_file(self, tmp_path):
         input_file = tmp_path / "clip.aris"
@@ -32,7 +37,7 @@ class TestHasExistingPredictions:
         output_dir.mkdir()
         (output_dir / "FCe_clip_ID_.txt").write_text("marker")
 
-        assert has_existing_predictions(input_file, output_dir) is True
+        assert _any_finished(input_file, output_dir) is True
 
     def test_true_when_any_file_in_directory_has_a_marker(self, tmp_path):
         input_dir = tmp_path / "batch"
@@ -43,7 +48,7 @@ class TestHasExistingPredictions:
         output_dir.mkdir()
         (output_dir / "FCe_clipB_ID_.txt").write_text("marker")
 
-        assert has_existing_predictions(input_dir, output_dir) is True
+        assert _any_finished(input_dir, output_dir) is True
 
     def test_false_for_directory_with_no_markers(self, tmp_path):
         input_dir = tmp_path / "batch"
@@ -52,14 +57,14 @@ class TestHasExistingPredictions:
         output_dir = tmp_path / "out"
         output_dir.mkdir()
 
-        assert has_existing_predictions(input_dir, output_dir) is False
+        assert _any_finished(input_dir, output_dir) is False
 
     def test_false_when_input_path_is_neither_file_nor_dir(self, tmp_path):
         missing = tmp_path / "does-not-exist"
         output_dir = tmp_path / "out"
         output_dir.mkdir()
 
-        assert has_existing_predictions(missing, output_dir) is False
+        assert _any_finished(missing, output_dir) is False
 
 
 class TestNextAvailableOutputDir:
@@ -445,13 +450,13 @@ class TestFinishedRuleIsTheEngines:
         return recordings, out
 
     def _all_agree_it_is_finished(self, recordings, out):
-        assert has_existing_predictions(recordings, out) is True
+        assert _any_finished(recordings, out) is True
         assert discover_inputs(recordings, out).remaining == []
         assert get_valid_files(recordings, out) == []
 
     def test_nothing_is_finished_in_an_empty_folder(self, folders):
         recordings, out = folders
-        assert has_existing_predictions(recordings, out) is False
+        assert _any_finished(recordings, out) is False
         assert discover_inputs(recordings, out).remaining == [recordings / "clip.aris"]
         assert get_valid_files(recordings, out) == [recordings / "clip.aris"]
 
@@ -475,7 +480,7 @@ class TestFinishedRuleIsTheEngines:
     def test_a_failed_attempt_is_not_finished(self, folders):
         recordings, out = folders
         ProcessedFilesRecord(out).add(_record_row("clip.aris", status="failed"))
-        assert has_existing_predictions(recordings, out) is False
+        assert _any_finished(recordings, out) is False
         assert get_valid_files(recordings, out) == [recordings / "clip.aris"]
 
 

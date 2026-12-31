@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import {
   choiceOptions,
   describeFinished,
+  dialogTitle,
+  finishedNote,
   isOverwriteConfirmed,
   NEW_FOLDER,
   OVERWRITE,
@@ -15,20 +17,30 @@ import {
 
 const PATH_CLASS = 'font-mono text-xs border rounded px-2 py-1.5 break-all'
 const SECONDARY_BUTTON =
-  'px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition-colors'
+  'px-3 py-1.5 text-sm rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-white'
+// Both steps scroll inside the window, so the buttons are never pushed
+// off a short one by a long path or a long list of reasons.
+const PANEL_CLASS = 'bg-white rounded-xl shadow-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto'
 
 // Asks what to do about recordings that are already finished in the
 // results folder. `found` is readExistingResults() of the server's answer.
 // onStart(choice) sends the job again with the choice made.
 //
 // Overwrite takes a second step: a popup the user must type a word into.
+//
+// While `submitting`, the job has been sent and cannot be called back, so
+// nothing here can be changed or dismissed: closing the dialog then would
+// look like cancelling a job that still starts.
 export default function ExistingResultsDialog({ found, submitting, onCancel, onStart }) {
   const [choice, setChoice] = useState(found.defaultChoice)
   const [confirmingOverwrite, setConfirmingOverwrite] = useState(false)
   const [typed, setTyped] = useState('')
-  // The form behind is out of reach, so the keyboard starts here.
+  // The form behind is out of reach, so the keyboard starts here, and
+  // comes back here from the overwrite popup.
   const panel = useRef(null)
-  useEffect(() => { panel.current?.focus() }, [])
+  useEffect(() => {
+    if (!confirmingOverwrite) panel.current?.focus()
+  }, [confirmingOverwrite])
 
   function start() {
     if (choice === OVERWRITE) {
@@ -47,7 +59,7 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
           role="dialog"
           aria-modal="true"
           aria-labelledby="overwrite-title"
-          className="bg-white rounded-xl shadow-lg max-w-md w-full p-6 space-y-4"
+          className={`${PANEL_CLASS} max-w-md`}
           onSubmit={event => {
             event.preventDefault()
             if (confirmed && !submitting) onStart(OVERWRITE)
@@ -67,6 +79,7 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
               type="text"
               value={typed}
               onChange={event => setTyped(event.target.value)}
+              readOnly={submitting}
               autoFocus
               autoComplete="off"
               spellCheck={false}
@@ -74,7 +87,12 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
             />
           </div>
           <div className="flex justify-end gap-3 pt-2">
-            <button type="button" onClick={() => setConfirmingOverwrite(false)} className={SECONDARY_BUTTON}>
+            <button
+              type="button"
+              onClick={() => setConfirmingOverwrite(false)}
+              disabled={submitting}
+              className={SECONDARY_BUTTON}
+            >
               Back
             </button>
             <button
@@ -101,12 +119,13 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
         role="dialog"
         aria-modal="true"
         aria-labelledby="existing-results-title"
-        className="bg-white rounded-xl shadow-lg max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto focus:outline-none"
+        className={`${PANEL_CLASS} max-w-lg focus:outline-none`}
       >
-        <h2 id="existing-results-title" className="text-lg font-semibold text-gray-900">Results already exist</h2>
+        <h2 id="existing-results-title" className="text-lg font-semibold text-gray-900">{dialogTitle(found)}</h2>
         <div className="text-sm text-gray-600 space-y-2">
           <p className={`${PATH_CLASS} bg-gray-50 border-gray-200`}>{found.existingOutputDir}</p>
           <p>{describeFinished(found)}</p>
+          <p className="text-xs text-gray-500">{finishedNote(found)}</p>
         </div>
 
         <fieldset className="space-y-2">
@@ -124,6 +143,7 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
                 value={option.value}
                 checked={choice === option.value}
                 onChange={() => setChoice(option.value)}
+                disabled={submitting}
                 className="mt-1"
               />
               <span className="min-w-0">
@@ -155,7 +175,7 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
         )}
 
         <div className="flex justify-end gap-3 pt-2">
-          <button type="button" onClick={onCancel} className={SECONDARY_BUTTON}>
+          <button type="button" onClick={onCancel} disabled={submitting} className={SECONDARY_BUTTON}>
             Cancel
           </button>
           <button

@@ -45,6 +45,11 @@ Contains FishEye's fish tracks in the standard MOT format used by computer
 vision research and evaluation tools. Most users won't need this. It's intended
 for technical/research use.
 
+Frames and track IDs in this file count from 1, as the MOT format does. Ticking
+MOT does not change any other file. In earlier versions it did: with MOT ticked,
+the frame numbers and track IDs in the other exports, such as the frame in the
+Fish Count File, were one higher than without it. Fish counts were not affected.
+
 ## Other files FishEye keeps in the results folder
 
 - **`fisheye_processed_files.csv`** records every attempt at every recording:
