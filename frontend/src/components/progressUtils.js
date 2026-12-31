@@ -568,11 +568,19 @@ export function echotasticKeptMessage(echotasticKept) {
     : `Kept ${echotasticKept.toLocaleString()} Echotastic files where they were, because they may hold an analyst's marks. They were not moved or replaced, and no new Echotastic file was written for those recordings.`
 }
 
-// Shown on the job page while the results folder's record file cannot be
-// added to. The job carries on; the rows are kept and added later.
-export const RECORD_WAITING_MESSAGE =
-  'FishEye could not add to fisheye_processed_files.csv in the results folder. If it is open in Excel or another program, close it. ' +
-  'The job carries on and nothing is lost: the missing rows are kept beside it and added as soon as the file can be written.'
+// Shown on the job page when the results folder's record file cannot be
+// added to. While the job runs it carries on and tries again with each
+// recording. Once it has ended nothing tries again until another job saves
+// to the folder: fisheye takes up the rows left in the pending file then.
+export function recordWaitingMessage(jobEnded) {
+  const problem =
+    'FishEye could not add to fisheye_processed_files.csv in the results folder. If it is open in Excel or another program, close it. '
+  return jobEnded
+    ? problem +
+        'Nothing is lost: the missing rows are kept beside it in fisheye_processed_files.pending.csv, and FishEye adds them the next time a job saves results to this folder.'
+    : problem +
+        'The job carries on and nothing is lost: the missing rows are kept beside it and added as soon as the file can be written.'
+}
 
 // filesComplete undercounts successes: the pipeline's per-file stats logging
 // is wrapped in a bare except-pass, so a file can succeed and export without

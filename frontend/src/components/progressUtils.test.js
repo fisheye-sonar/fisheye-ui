@@ -18,6 +18,7 @@ import {
   skippedFilesMessage,
   unknownFolderCountsMessage,
   echotasticKeptMessage,
+  recordWaitingMessage,
   summarizeError,
 } from './progressUtils'
 
@@ -1031,6 +1032,22 @@ describe('the folder figures in a summary', () => {
     const state = applySummary(initialProgressState(), { revision: 1, record_waiting: true })
     expect(state.recordWaiting).toBe(true)
     expect(applySummary(state, { revision: 2, record_waiting: false }).recordWaiting).toBe(false)
+  })
+
+  it('say the job carries on only while it is running', () => {
+    const running = recordWaitingMessage(false)
+    expect(running).toContain('The job carries on')
+    expect(running).toContain('as soon as the file can be written')
+
+    const ended = recordWaitingMessage(true)
+    expect(ended).not.toContain('carries on')
+    expect(ended).toContain('fisheye_processed_files.pending.csv')
+    expect(ended).toContain('the next time a job saves results to this folder')
+
+    for (const message of [running, ended]) {
+      expect(message).toContain('close it')
+      expect(message).toContain('othing is lost')
+    }
   })
 
   it('are zero for a summary from before they were kept', () => {

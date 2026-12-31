@@ -13,7 +13,7 @@ import {
   skippedFilesMessage,
   unknownFolderCountsMessage,
   echotasticKeptMessage,
-  RECORD_WAITING_MESSAGE,
+  recordWaitingMessage,
 } from './progressUtils'
 import { adviceForErrors } from './errorAdvice'
 import ResultsPanel, { ExportFailureList } from './ResultsPanel'
@@ -230,7 +230,7 @@ export default function ProgressView({ jobId, onBack }) {
 
           {recordWaiting && (
             <p className="text-sm text-amber-700 bg-amber-50 rounded-lg px-3 py-2">
-              {RECORD_WAITING_MESSAGE}
+              {recordWaitingMessage(done)}
             </p>
           )}
 
