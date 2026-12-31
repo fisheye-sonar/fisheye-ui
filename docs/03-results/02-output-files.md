@@ -59,9 +59,9 @@ Fish Count File, were one higher than without it. Fish counts were not affected.
   cannot add to it, and keeps the new rows in
   `fisheye_processed_files.pending.csv` until it can.
 - **`fisheye_predictions`** holds one file per recording with the marks FishEye
-  predicted, written whenever an ARISFish Count File is. It is kept so that a
-  file you have corrected in ARISFish can later be compared with what FishEye
-  first predicted. FishEye never changes these files.
+  predicted, written whenever an ARISFish Count File or an Echotastic file is.
+  It is kept so that a file you have corrected can later be compared with what
+  FishEye first predicted. FishEye never changes these files.
 - **`replaced_` folders** hold results that an **Overwrite** replaced. They are
   safe to delete once you no longer need the old results.
 - **`<job id>_params.json`** records the settings a job was run with.
