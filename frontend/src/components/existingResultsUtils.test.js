@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   choiceOptions,
@@ -5,8 +6,11 @@ import {
   describeFinished,
   dialogTitle,
   finishedNote,
+  formSettings,
+  inlineSettingsDifferences,
   inlineUnknownCountsWarning,
   isOverwriteConfirmed,
+  isSameSetting,
   loadFolderCheck,
   NEW_FOLDER,
   OVERWRITE,
@@ -14,10 +18,19 @@ import {
   PROCESS_REMAINING,
   protectedEchotasticLine,
   readExistingResults,
+  readKnownSettings,
   settingsDifferenceLines,
-  showsSettingsWarning,
+  settingsDifferences,
+  settingsDifferencesFor,
   unknownCountsLines,
+  weightsFileName,
 } from './existingResultsUtils'
+
+// The cases the server's own comparison is tested against too (see the
+// file): the two are one rule written twice.
+const SETTINGS_CASES = JSON.parse(
+  readFileSync(new URL('../../../tests/fixtures/settings_comparison.json', import.meta.url), 'utf8')
+)
 
 const DETAIL = {
   message: 'Some recordings are already finished in this folder.',
@@ -41,9 +54,24 @@ describe('readExistingResults', () => {
       choices: ['process_remaining', 'new_folder', 'overwrite'],
       defaultChoice: 'process_remaining',
       settingsDifferences: [],
+      overwriteSettingsDifferences: [],
       folderCounts: { finished: 0, unknown: 0, unknownInInput: 0 },
       protectedEchotastic: { count: 0, reasons: [] },
     })
+  })
+
+  it('reads the settings that differ for each choice that keeps the folder', () => {
+    const direction = { setting: 'upstream_direction', new: 'right', earlier: ['left'] }
+    const model = { setting: 'model', new: 'other.pt', earlier: ['model.pt'] }
+    const found = readExistingResults({
+      ...DETAIL,
+      settings_differences: [model, direction],
+      overwrite_settings_differences: [model],
+    })
+    expect(found.settingsDifferences).toEqual([model, direction])
+    expect(found.overwriteSettingsDifferences).toEqual([model])
+    // An older server names none for an overwrite.
+    expect(readExistingResults({ ...DETAIL, settings_differences: [model] }).overwriteSettingsDifferences).toEqual([])
   })
 
   it('reads the folder\'s unknown counts and the Echotastic files to be kept', () => {
@@ -163,24 +191,172 @@ describe('the settings warning', () => {
     { setting: 'distance_offset', new: 1.5, earlier: ['0.0'] },
   ]
 
-  it('names each setting with this job\'s value and the earlier ones', () => {
+  it('names each setting with this job\'s value and the others, direction first', () => {
     expect(settingsDifferenceLines(DIFFERENCES)).toEqual([
-      'Model: other.pt for this job, model.pt and older.pt for the finished recordings.',
-      'Upstream direction: right for this job, left for the finished recordings.',
-      'Distance offset: 1.5 m for this job, 0.0 m for the finished recordings.',
+      {
+        setting: 'upstream_direction',
+        title: 'Upstream direction differs.',
+        text:
+          'This job uses right. Recordings this job leaves unchanged use left. ' +
+          'The folder total will combine counts made with both directions.',
+      },
+      {
+        setting: 'model',
+        title: 'Model differs.',
+        text:
+          'This job uses other.pt. Recordings this job leaves unchanged use model.pt and older.pt. ' +
+          'The folder total will combine counts made by different models.',
+      },
+      {
+        setting: 'distance_offset',
+        title: 'Distance offset differs.',
+        text:
+          'This job uses 1.5 m. Recordings this job leaves unchanged use 0.0 m. ' +
+          'Marks in this folder will be placed at different distances from the fish.',
+      },
     ])
   })
 
-  it('ignores a setting it does not know', () => {
+  it('lists more than two earlier values with commas', () => {
+    const [line] = settingsDifferenceLines([{ setting: 'model', new: 'd.pt', earlier: ['a.pt', 'b.pt', 'c.pt'] }])
+    expect(line.text).toContain('use a.pt, b.pt and c.pt.')
+  })
+
+  it('never speaks of one choice, since the form and both choices in the dialog use it', () => {
+    const words = settingsDifferenceLines(DIFFERENCES).map(line => `${line.title} ${line.text}`).join(' ')
+    expect(words).not.toMatch(/remaining|overwrit|finished/i)
+  })
+
+  it('ignores a setting it does not know, and one with nothing that differs', () => {
     expect(settingsDifferenceLines([{ setting: 'colour', new: 'red', earlier: ['blue'] }])).toEqual([])
+    expect(settingsDifferenceLines([{ setting: 'model', new: 'a.pt', earlier: [] }])).toEqual([])
+    expect(settingsDifferenceLines([{ setting: 'model', new: 'a.pt' }])).toEqual([])
     expect(settingsDifferenceLines(undefined)).toEqual([])
   })
 
-  it('is shown only for process remaining, which is what mixes two runs', () => {
-    expect(showsSettingsWarning(PROCESS_REMAINING, DIFFERENCES)).toBe(true)
-    expect(showsSettingsWarning(NEW_FOLDER, DIFFERENCES)).toBe(false)
-    expect(showsSettingsWarning(OVERWRITE, DIFFERENCES)).toBe(false)
-    expect(showsSettingsWarning(PROCESS_REMAINING, [])).toBe(false)
+  describe('in the dialog', () => {
+    const direction = { setting: 'upstream_direction', new: 'right', earlier: ['left'] }
+    const model = { setting: 'model', new: 'other.pt', earlier: ['model.pt'] }
+    // The direction differs only for a recording this job would overwrite.
+    const found = { settingsDifferences: [model, direction], overwriteSettingsDifferences: [model] }
+
+    it('is about every finished recording for process remaining', () => {
+      expect(settingsDifferencesFor(PROCESS_REMAINING, found)).toEqual([model, direction])
+    })
+
+    it('is about the recordings outside the job for an overwrite', () => {
+      expect(settingsDifferencesFor(OVERWRITE, found)).toEqual([model])
+    })
+
+    it('is not given for a new folder, which mixes nothing', () => {
+      expect(settingsDifferencesFor(NEW_FOLDER, found)).toEqual([])
+    })
+
+    it('changes with the choice, back and forth', () => {
+      const titles = choice => settingsDifferenceLines(settingsDifferencesFor(choice, found)).map(line => line.title)
+      expect(titles(PROCESS_REMAINING)).toEqual(['Upstream direction differs.', 'Model differs.'])
+      expect(titles(OVERWRITE)).toEqual(['Model differs.'])
+      expect(titles(NEW_FOLDER)).toEqual([])
+      expect(titles(PROCESS_REMAINING)).toEqual(['Upstream direction differs.', 'Model differs.'])
+    })
+
+    it('is nothing when the server named no differences', () => {
+      expect(settingsDifferencesFor(PROCESS_REMAINING, { settingsDifferences: [] })).toEqual([])
+      expect(settingsDifferencesFor(OVERWRITE, { settingsDifferences: [model] })).toEqual([])
+      expect(settingsDifferencesFor(OVERWRITE, undefined)).toEqual([])
+    })
+  })
+})
+
+describe('comparing the form\'s settings with those on record', () => {
+  // What the folder check would say of the recordings: every value it was
+  // given for each setting, unknown and repeated ones included, to show
+  // that neither is needed from the server.
+  const onRecord = retained => readKnownSettings(Object.fromEntries(
+    ['upstream_direction', 'model', 'distance_offset'].map(setting => [
+      setting,
+      retained.map(row => row[setting] ?? ''),
+    ])
+  ))
+  const earlierBySetting = differences =>
+    Object.fromEntries(differences.map(difference => [difference.setting, difference.earlier]))
+
+  for (const testCase of SETTINGS_CASES.comparisons) {
+    it(`agrees with the server: ${testCase.name}`, () => {
+      const differences = settingsDifferences(onRecord(testCase.retained), testCase.current)
+      expect(earlierBySetting(differences)).toEqual(testCase.expected)
+    })
+  }
+
+  it('gives each difference as the server does', () => {
+    expect(settingsDifferences(
+      { upstream_direction: ['left'], model: ['old.pt'], distance_offset: ['0.0'] },
+      { upstream_direction: 'right', model: 'old.pt', distance_offset: 1.5 }
+    )).toEqual([
+      { setting: 'upstream_direction', new: 'right', earlier: ['left'] },
+      { setting: 'distance_offset', new: 1.5, earlier: ['0.0'] },
+    ])
+  })
+
+  it('compares an offset as a number and anything else as it is written', () => {
+    expect(isSameSetting('distance_offset', '2', 2.0)).toBe(true)
+    expect(isSameSetting('distance_offset', '1e0', 1)).toBe(true)
+    expect(isSameSetting('distance_offset', '2', 2.5)).toBe(false)
+    // Not a number on record: differs, and is not taken for 0.
+    expect(isSameSetting('distance_offset', 'unknown', 0)).toBe(false)
+    expect(isSameSetting('distance_offset', ' ', 0)).toBe(false)
+    expect(isSameSetting('model', '1.0', 1)).toBe(false)
+    expect(isSameSetting('upstream_direction', 'left', 'left')).toBe(true)
+    expect(isSameSetting('upstream_direction', 'Left', 'left')).toBe(false)
+  })
+
+  it('reads nothing known from an answer that names no settings', () => {
+    const nothing = { upstream_direction: [], model: [], distance_offset: [] }
+    expect(readKnownSettings(undefined)).toEqual(nothing)
+    expect(readKnownSettings({})).toEqual(nothing)
+    expect(readKnownSettings({ model: 'old.pt', upstream_direction: [null, 3, ''] })).toEqual(nothing)
+    expect(settingsDifferences(nothing, { upstream_direction: 'right', model: 'a.pt', distance_offset: 0 })).toEqual([])
+    expect(settingsDifferences(undefined, { upstream_direction: 'right' })).toEqual([])
+  })
+
+  for (const path of SETTINGS_CASES.model_paths) {
+    it(`knows a model by its file name: ${path.posix} and ${path.windows}`, () => {
+      for (const weights of [path.posix, path.windows]) {
+        expect(weightsFileName(weights)).toBe(path.name)
+        expect(formSettings({ customWeightsPath: weights, modelWeights: 'old.pt' }).model).toBe(path.name)
+        expect(formSettings({ customWeightsPath: '', modelWeights: weights }).model).toBe(path.name)
+      }
+    })
+  }
+
+  // How the offset field stands while it holds no number.
+  const FIELD = { empty: parseFloat(''), NaN }
+  const asInTheForm = form => ({
+    ...form,
+    distanceOffset: typeof form.distanceOffset === 'object' ? FIELD[form.distanceOffset.field] : form.distanceOffset,
+  })
+
+  for (const testCase of SETTINGS_CASES.form_only) {
+    it(`on the form: ${testCase.name}`, () => {
+      const form = asInTheForm(testCase.form)
+      if (typeof testCase.form.distanceOffset === 'object') expect(form.distanceOffset).toBeNaN()
+      const differences = settingsDifferences(onRecord(testCase.retained), formSettings(form))
+      expect(earlierBySetting(differences)).toEqual(testCase.expected)
+    })
+  }
+
+  it('has nothing to compare for a setting the form has no value for', () => {
+    expect(formSettings({ customWeightsPath: '', modelWeights: '', upstreamDirection: '', distanceOffset: NaN })).toEqual({
+      upstream_direction: null,
+      model: null,
+      distance_offset: null,
+    })
+    expect(formSettings({
+      customWeightsPath: ' C:\\models\\fish.pt ',
+      modelWeights: 'old.pt',
+      upstreamDirection: 'left',
+      distanceOffset: 0,
+    })).toEqual({ upstream_direction: 'left', model: 'fish.pt', distance_offset: 0 })
   })
 })
 
@@ -321,10 +497,28 @@ describe('the check of the results folder before Start', () => {
     const asked = []
     const check = await loadFolderCheck('/data/in put', '/data/results', async url => {
       asked.push(url)
-      return answer({ finished: 125, unknown: 12, unknown_in_input: 0, input_finished: 0 })
+      return answer({
+        finished: 125,
+        unknown: 12,
+        unknown_in_input: 0,
+        input_finished: 0,
+        known_settings: { upstream_direction: ['left'], model: ['model.pt', 'old.pt'] },
+      })
     })
     expect(asked).toEqual(['/jobs/folder-check?input_path=%2Fdata%2Fin+put&output_dir=%2Fdata%2Fresults'])
-    expect(check).toEqual({ finished: 125, unknown: 12, unknownInInput: 0, inputFinished: 0 })
+    expect(check).toEqual({
+      finished: 125,
+      unknown: 12,
+      unknownInInput: 0,
+      inputFinished: 0,
+      knownSettings: { upstream_direction: ['left'], model: ['model.pt', 'old.pt'], distance_offset: [] },
+    })
+  })
+
+  it('reads no settings from a server that sends none', async () => {
+    const check = await loadFolderCheck('/data/in', '', async () => answer({ finished: 3 }))
+    expect(check.knownSettings).toEqual({ upstream_direction: [], model: [], distance_offset: [] })
+    expect(inlineSettingsDifferences(check, { upstream_direction: 'right' })).toEqual([])
   })
 
   it('leaves out a results folder that was not chosen', async () => {
@@ -352,5 +546,49 @@ describe('the check of the results folder before Start', () => {
     expect(inlineUnknownCountsWarning({ finished: 125, unknown: 12, unknownInInput: 3, inputFinished: 3 })).toBeNull()
     expect(inlineUnknownCountsWarning({ finished: 125, unknown: 0, unknownInInput: 0, inputFinished: 0 })).toBeNull()
     expect(inlineUnknownCountsWarning(null)).toBeNull()
+  })
+
+  describe('the settings warning on the form', () => {
+    const check = {
+      finished: 125,
+      unknown: 0,
+      unknownInInput: 0,
+      inputFinished: 0,
+      knownSettings: { upstream_direction: ['left'], model: ['model.pt'], distance_offset: ['0.0'] },
+    }
+    const form = {
+      customWeightsPath: '',
+      modelWeights: 'model.pt',
+      upstreamDirection: 'left',
+      distanceOffset: 0,
+    }
+    const titles = (folderCheck, fields) =>
+      settingsDifferenceLines(inlineSettingsDifferences(folderCheck, formSettings(fields))).map(line => line.title)
+
+    it('follows the settings as they are edited, from one answer about the folder', () => {
+      expect(titles(check, form)).toEqual([])
+      expect(titles(check, { ...form, upstreamDirection: 'right' })).toEqual(['Upstream direction differs.'])
+      // Cleared as soon as the direction matches again.
+      expect(titles(check, form)).toEqual([])
+      expect(titles(check, { ...form, upstreamDirection: 'right', customWeightsPath: '/models/new.pt' })).toEqual([
+        'Upstream direction differs.',
+        'Model differs.',
+      ])
+      expect(titles(check, { ...form, distanceOffset: 1.5 })).toEqual(['Distance offset differs.'])
+      expect(titles(check, { ...form, distanceOffset: NaN })).toEqual([])
+    })
+
+    it('is given only when Start would open no dialog', () => {
+      const different = { ...form, upstreamDirection: 'right' }
+      // The dialog gives the warning itself, for the choice made there.
+      expect(titles({ ...check, inputFinished: 3 }, different)).toEqual([])
+      // Not asked yet, or could not be asked.
+      expect(titles(null, different)).toEqual([])
+    })
+
+    it('says nothing of a folder with no settings on record', () => {
+      const older = { ...check, knownSettings: readKnownSettings(undefined) }
+      expect(titles(older, { ...form, upstreamDirection: 'right' })).toEqual([])
+    })
   })
 })

@@ -18,6 +18,7 @@ from fisheye_ui.output_paths import (
     OutputNameConflict,
     ResultsFolderUnusable,
     find_existing_results,
+    known_settings,
     next_available_output_dir,
     reserve_new_output_dir,
     settings_differences,
@@ -155,6 +156,7 @@ def _prepare_job(request: JobCreateRequest) -> dict:
         if found.remaining:
             choices.insert(0, "process_remaining")
         if choice is None:
+            new_settings = _settings_to_compare(request)
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -165,8 +167,13 @@ def _prepare_job(request: JobCreateRequest) -> dict:
                     "remaining": len(found.remaining),
                     "choices": choices,
                     "default_choice": choices[0],
-                    "settings_differences": settings_differences(
-                        found, _settings_to_compare(request)
+                    # For Process remaining, which leaves every finished
+                    # recording as it is.
+                    "settings_differences": settings_differences(found, new_settings),
+                    # For Overwrite, which counts the job's own recordings
+                    # again: only the others keep their earlier settings.
+                    "overwrite_settings_differences": settings_differences(
+                        found, new_settings, outside_inputs=True
                     ),
                     # For the warning about the folder's totals, and for
                     # the overwrite popup.
@@ -254,11 +261,16 @@ async def create_job(request: JobCreateRequest, http_request: Request):
 def check_results_folder(input_path: str = "", output_dir: Optional[str] = None):
     """What the results folder a job would write to already holds, for the
     form to warn about before Start is pressed: finished recordings whose
-    counts are not known are left out of the folder's totals.
+    counts are not known are left out of the folder's totals, and those
+    counted with other settings than the job's are mixed into them.
 
     When an input recording is already finished, pressing Start opens the
-    dialog, which gives this warning itself. When none is, there is no
-    dialog, and the form shows it from this.
+    dialog, which gives these warnings itself. When none is, there is no
+    dialog, and the form shows them from this.
+
+    The settings on record are given as they are, not compared with a
+    job's: the form compares them with its own, so that changing a setting
+    does not have the folder read again.
 
     Only reads: nothing is put right or written here, unlike Start (see
     _prepare_job). Anything that cannot be read answers as an empty folder;
@@ -275,7 +287,9 @@ def check_results_folder(input_path: str = "", output_dir: Optional[str] = None)
         folder = Path(output_dir or (source if source.is_dir() else source.parent))
         found = find_existing_results(source, folder)
         return FolderCheckResponse(
-            **found.unknown_counts(), input_finished=len(found.finished)
+            **found.unknown_counts(),
+            input_finished=len(found.finished),
+            known_settings=known_settings(found),
         )
     except (OSError, ValueError):
         return FolderCheckResponse()

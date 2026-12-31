@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import UpdateBanner from './UpdateBanner'
 import ExistingResultsDialog from './ExistingResultsDialog'
-import { confirmedRequest, inlineUnknownCountsWarning, loadFolderCheck, readExistingResults } from './existingResultsUtils'
+import SettingsWarning from './SettingsWarning'
+import {
+  confirmedRequest,
+  formSettings,
+  inlineSettingsDifferences,
+  inlineUnknownCountsWarning,
+  loadFolderCheck,
+  readExistingResults,
+  settingsDifferenceLines,
+} from './existingResultsUtils'
 import {
   RequestError,
   describeCaughtError,
@@ -138,9 +147,10 @@ export default function SubmitForm({ onJobCreated }) {
   // request it was found for ({ found, request, asked }).
   const [existingResults, setExistingResults] = useState(null)
   // What the results folder already holds, asked whenever the input or the
-  // results folder changes. Only used to warn, before Start, about
-  // finished recordings whose counts are not known, when Start would open
-  // no dialog to say so.
+  // results folder changes. Only used to warn, before Start, when Start
+  // would open no dialog to say so: about finished recordings whose counts
+  // are not known, and about ones counted with other settings than this
+  // job's.
   const [folderCheck, setFolderCheck] = useState(null)
   useEffect(() => {
     let cancelled = false
@@ -158,6 +168,16 @@ export default function SubmitForm({ onJobCreated }) {
     }
   }, [inputPath, outputDir])
   const unknownCountsWarning = inlineUnknownCountsWarning(folderCheck)
+  // Compared here, with the form as it stands, so that changing a setting
+  // changes the warning at once. The folder is not asked about again: the
+  // check above runs only when a path changes. Another job finishing in
+  // the folder while the form is open is therefore not seen until then.
+  const settingsWarning = settingsDifferenceLines(
+    inlineSettingsDifferences(
+      folderCheck,
+      formSettings({ customWeightsPath, modelWeights, upstreamDirection, distanceOffset })
+    )
+  )
 
   async function browsePath(type) {
     setPicking(type)
@@ -784,6 +804,8 @@ export default function SubmitForm({ onJobCreated }) {
               </div>
             </div>
           </details>
+
+          <SettingsWarning lines={settingsWarning} />
 
           {unknownCountsWarning && (
             <p role="alert" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">

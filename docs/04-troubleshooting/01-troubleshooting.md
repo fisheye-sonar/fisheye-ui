@@ -225,16 +225,28 @@ Things to know:
 - **Process remaining files** does not add new file types to finished
   recordings. If you tick an export they lack, only the remaining recordings
   get it. Use **Overwrite** or **Save to a new folder** to redo them.
-- If any finished recording in the folder was counted with a different model,
-  upstream direction or distance offset, the dialog says so before you
-  continue with **Process remaining files**. This covers every finished
-  recording in the folder, not only the ones you selected, because the
-  folder's totals and summary add them all up. Two limits:
+- If a job would leave recordings in the folder that were counted with a
+  different model, upstream direction or distance offset, FishEye says so
+  before the job starts. In this dialog the warning is shown for **Process
+  remaining files** and for **Overwrite**. If none of the recordings you
+  selected is finished, there is no dialog, and the warning is on the form
+  above **Run inference** instead. It is only a warning: you can still start
+  the job. It covers every finished recording the job leaves unchanged, not
+  only the ones you selected, because the folder's totals and summary add
+  them all up. **Overwrite** counts the recordings you selected again, so
+  only the others are compared. **Save to a new folder** mixes nothing, so it
+  gives no warning. Keep these limits in mind.
+  - Older versions saved counts without the job settings in the summary
+    CSV. FishEye compares only the settings it knows. If none are known,
+    you won't see a settings warning. Before combining counts, look for
+    the earlier job's [`<job id>_params.json`](../03-results/02-output-files.md)
+    in the results folder. If it's there, check `upstream_direction`
+    against the direction you selected.
   - Models are compared by file name. Two different model files with the same
     name, such as two custom `best.pt` files, are not told apart.
-  - The warning is part of this dialog. If none of the recordings you selected
-    has results, there is no dialog and no warning, even if the folder holds
-    other recordings counted with different settings.
+  - The warning on the form is worked out when you choose the input and the
+    results folder, and follows the settings as you change them. It does not
+    see recordings that another job finishes in the folder after that.
 - If the folder holds recordings from an earlier version of FishEye whose counts
   cannot be recovered, FishEye says how many. They are left out of the folder's
   totals.

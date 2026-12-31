@@ -24,6 +24,13 @@ from fisheye_ui.job_outputs import record_written_file
 from fisheye_ui.output_paths import ExistingResults
 
 
+_SETTINGS_CASES = json.loads(
+    (Path(__file__).parents[1] / "fixtures" / "settings_comparison.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
 def _record_row(name, status="finished", up=1, down=0, **extra):
     """A row of a results folder's record file, as fisheye writes it."""
     finished = status == "finished"
@@ -291,6 +298,7 @@ class TestCreateJob:
         assert detail["choices"] == ["process_remaining", "new_folder", "overwrite"]
         assert detail["default_choice"] == "process_remaining"
         assert detail["settings_differences"] == []
+        assert detail["overwrite_settings_differences"] == []
         assert job_manager._jobs == {}
 
     def test_the_409_says_how_many_counts_the_folders_totals_will_lack(
@@ -344,19 +352,53 @@ class TestCreateJob:
     def test_the_folder_can_be_checked_before_start(self, client, partly_done):
         recordings, results = partly_done
         query = {"input_path": str(recordings), "output_dir": str(results)}
+        on_record = {
+            "model": ["model.pt"],
+            "upstream_direction": ["left"],
+            "distance_offset": ["0.0"],
+        }
         assert client.get("/jobs/folder-check", params=query).json() == {
             "finished": 1,
             "unknown": 0,
             "unknown_in_input": 0,
             "input_finished": 1,
+            "known_settings": on_record,
         }
 
+        # One from an older version has no settings on record to add.
         (results / "FCe_elsewhere_ID_.txt").write_text("from an older version")
         assert client.get("/jobs/folder-check", params=query).json() == {
             "finished": 2,
             "unknown": 1,
             "unknown_in_input": 0,
             "input_finished": 1,
+            "known_settings": on_record,
+        }
+
+    def test_the_folder_check_gives_the_settings_on_record_for_the_form_to_compare(
+        self, client, partly_done, tmp_path
+    ):
+        """New recordings for a folder that already holds others: Start
+        would open no dialog, so the form warns from this."""
+        recordings, results = partly_done
+        ProcessedFilesRecord(results).add(
+            _record_row("elsewhere.aris", upstream_direction="right", model="old.pt")
+        )
+        new = tmp_path / "new"
+        new.mkdir()
+        (new / "today.aris").write_text("data")
+
+        check = client.get(
+            "/jobs/folder-check",
+            params={"input_path": str(new), "output_dir": str(results)},
+        ).json()
+
+        assert check["input_finished"] == 0
+        # Each value once. b.aris failed, so its settings are not given.
+        assert check["known_settings"] == {
+            "model": ["model.pt", "old.pt"],
+            "upstream_direction": ["left", "right"],
+            "distance_offset": ["0.0"],
         }
 
     def test_checking_the_folder_writes_nothing_and_never_fails(
@@ -378,6 +420,7 @@ class TestCreateJob:
             "unknown": 0,
             "unknown_in_input": 0,
             "input_finished": 0,
+            "known_settings": {},
         }
         assert client.get("/jobs/folder-check").json() == empty
         missing = {"input_path": str(tmp_path / "nowhere")}
@@ -526,6 +569,58 @@ class TestCreateJob:
             {"setting": "upstream_direction", "new": "right", "earlier": ["left"]},
             {"setting": "distance_offset", "new": 1.5, "earlier": ["0.0"]},
         ]
+
+    def test_the_409_names_for_an_overwrite_what_it_leaves_as_it_is(
+        self, client, partly_done
+    ):
+        """elsewhere.aris is not one of the job's, so it stays as it is
+        whichever is chosen."""
+        recordings, results = partly_done
+        ProcessedFilesRecord(results).add(_record_row("elsewhere.aris", model="old.pt"))
+
+        detail = client.post(
+            "/jobs", json=self._body(partly_done, upstream_direction="right")
+        ).json()["detail"]
+
+        both = [
+            {"setting": "model", "new": "model.pt", "earlier": ["old.pt"]},
+            {"setting": "upstream_direction", "new": "right", "earlier": ["left"]},
+        ]
+        assert detail["settings_differences"] == both
+        assert detail["overwrite_settings_differences"] == both
+
+    def test_the_409_leaves_out_for_an_overwrite_what_it_counts_again(
+        self, client, partly_done
+    ):
+        """A difference confined to a recording being overwritten: a.aris is
+        one of the job's, so the direction it was counted with before does
+        not stay in the folder."""
+        recordings, results = partly_done
+        record = ProcessedFilesRecord(results)
+        record.add(_record_row("elsewhere.aris", upstream_direction="right"))
+
+        detail = client.post(
+            "/jobs", json=self._body(partly_done, upstream_direction="right")
+        ).json()["detail"]
+
+        assert detail["settings_differences"] == [
+            {"setting": "upstream_direction", "new": "right", "earlier": ["left"]},
+        ]
+        assert detail["overwrite_settings_differences"] == []
+
+    @pytest.mark.parametrize("path", _SETTINGS_CASES["model_paths"])
+    def test_a_model_is_compared_by_its_weights_files_name(self, path):
+        """On this system's own style of path, which is also what fisheye
+        writes the record with. The form, which does not know the system,
+        is tested on both (see the fixture)."""
+        from fisheye_ui.routes.jobs import _settings_to_compare
+        from fisheye_ui.schemas import JobCreateRequest
+
+        weights = path["windows" if os.name == "nt" else "posix"]
+        request = JobCreateRequest(
+            input_path="clip.aris", platform={"model": {"weights": weights}}
+        )
+        assert _settings_to_compare(request)["model"] == path["name"]
 
     def test_process_remaining_keeps_the_folder_and_tells_the_engine_to_skip(
         self, client, partly_done

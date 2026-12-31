@@ -115,6 +115,11 @@ class FolderCheckResponse(BaseModel):
     unknown: int = 0
     unknown_in_input: int = 0
     input_finished: int = 0
+    # The settings those finished recordings were counted with: each
+    # distinct value on record, by setting (model, upstream_direction,
+    # distance_offset). The form compares them with its own as they are
+    # edited. A setting with nothing on record is left out.
+    known_settings: Dict[str, List[str]] = {}
 
 
 class RecordingTotals(BaseModel):

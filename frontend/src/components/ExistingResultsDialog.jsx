@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import SettingsWarning from './SettingsWarning'
 import {
   choiceOptions,
   describeFinished,
@@ -9,9 +10,8 @@ import {
   OVERWRITE,
   OVERWRITE_WORD,
   overwriteLines,
-  SETTINGS_DIFFER_NOTE,
   settingsDifferenceLines,
-  showsSettingsWarning,
+  settingsDifferencesFor,
   unknownCountsLines,
 } from './existingResultsUtils'
 
@@ -108,7 +108,9 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
     )
   }
 
-  const differenceLines = settingsDifferenceLines(found.settingsDifferences)
+  // For the choice being looked at: what it would leave in the folder
+  // beside this job's own counts.
+  const differenceLines = settingsDifferenceLines(settingsDifferencesFor(choice, found))
   const countsLines = unknownCountsLines(choice, found)
 
   return (
@@ -159,14 +161,7 @@ export default function ExistingResultsDialog({ found, submitting, onCancel, onS
           ))}
         </fieldset>
 
-        {showsSettingsWarning(choice, found.settingsDifferences) && (
-          <div role="alert" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-1">
-            <p>{SETTINGS_DIFFER_NOTE}</p>
-            <ul className="list-disc pl-5">
-              {differenceLines.map(line => <li key={line}>{line}</li>)}
-            </ul>
-          </div>
-        )}
+        <SettingsWarning lines={differenceLines} />
 
         {countsLines.length > 0 && (
           <div role="alert" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-1">

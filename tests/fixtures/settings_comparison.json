@@ -1,0 +1,126 @@
+{
+  "about": [
+    "Cases for comparing a new job's settings with those on record for the finished recordings a results folder holds.",
+    "The comparison is written twice. The server makes it when Start is pressed (settings_differences in fisheye_ui/output_paths.py). The form makes it as its settings are edited, so that the folder is not read again for each change (settingsDifferences in frontend/src/components/existingResultsUtils.js).",
+    "tests/test_output_paths.py, tests/routes/test_jobs.py and frontend/src/components/existingResultsUtils.test.js all read this file, so that the two keep to one rule.",
+    "comparisons: run by both. current is the new job's settings. retained is one entry per finished recording the job leaves as it is, with the settings on record for it. A setting left out or empty is not on record. expected is the earlier values that differ, by setting.",
+    "model_paths: the weights file's name is what is on record. The form runs both styles of path, since it does not know which system the server is on. The server runs the style of the system it is on, which is also the one fisheye writes the record with.",
+    "form_only: run by the form's tests alone. The server is sent one weights value, already chosen, and never an offset that is not a number. A distanceOffset of {\"field\": \"empty\"} or {\"field\": \"NaN\"} stands for the offset field while it holds no number."
+  ],
+  "comparisons": [
+    {
+      "name": "a direction that differs is given once and an unknown one is ignored",
+      "current": { "upstream_direction": "right" },
+      "retained": [
+        { "upstream_direction": "left" },
+        { "upstream_direction": "right" },
+        { "upstream_direction": "left" },
+        { "upstream_direction": "" }
+      ],
+      "expected": { "upstream_direction": ["left"] }
+    },
+    {
+      "name": "a model of the same file name is the same model",
+      "current": { "model": "fish.pt" },
+      "retained": [{ "model": "fish.pt" }],
+      "expected": {}
+    },
+    {
+      "name": "every other model on record is given, each once",
+      "current": { "model": "fish.pt" },
+      "retained": [{ "model": "old.pt" }, { "model": "other.pt" }, { "model": "fish.pt" }, { "model": "old.pt" }],
+      "expected": { "model": ["old.pt", "other.pt"] }
+    },
+    {
+      "name": "an offset is compared as a number",
+      "current": { "distance_offset": 0 },
+      "retained": [{ "distance_offset": "0.0" }, { "distance_offset": "0" }, { "distance_offset": "0.0000000005" }],
+      "expected": {}
+    },
+    {
+      "name": "offsets match only when less than 1e-9 apart",
+      "current": { "distance_offset": 0 },
+      "retained": [{ "distance_offset": "0.000000001" }],
+      "expected": { "distance_offset": ["0.000000001"] }
+    },
+    {
+      "name": "an offset that differs is given as it is on record",
+      "current": { "distance_offset": 1.5 },
+      "retained": [{ "distance_offset": "0.0" }, { "distance_offset": "1.5" }, { "distance_offset": "1.50" }],
+      "expected": { "distance_offset": ["0.0"] }
+    },
+    {
+      "name": "each setting is compared on its own in a folder where only some are known",
+      "current": { "upstream_direction": "right", "model": "fish.pt", "distance_offset": 0 },
+      "retained": [
+        { "upstream_direction": "left", "distance_offset": "0.0" },
+        { "model": "old.pt" },
+        {}
+      ],
+      "expected": { "upstream_direction": ["left"], "model": ["old.pt"] }
+    },
+    {
+      "name": "recordings with no settings on record give nothing to compare",
+      "current": { "upstream_direction": "right", "model": "fish.pt", "distance_offset": 0 },
+      "retained": [{}, {}],
+      "expected": {}
+    },
+    {
+      "name": "an empty folder gives nothing to compare",
+      "current": { "upstream_direction": "right", "model": "fish.pt", "distance_offset": 0 },
+      "retained": [],
+      "expected": {}
+    }
+  ],
+  "model_paths": [
+    { "name": "fish.pt", "posix": "/models/fish.pt", "windows": "C:\\models\\fish.pt" },
+    { "name": "fish.pt", "posix": "weights/fish.pt", "windows": "weights\\fish.pt" },
+    { "name": "fish.pt", "posix": "fish.pt", "windows": "fish.pt" }
+  ],
+  "form_only": [
+    {
+      "name": "a custom weights file is used in place of the model chosen from the list",
+      "form": {
+        "customWeightsPath": "  /models/fish.pt  ",
+        "modelWeights": "old.pt",
+        "upstreamDirection": "left",
+        "distanceOffset": 0
+      },
+      "retained": [{ "model": "old.pt" }, { "model": "other.pt" }],
+      "expected": { "model": ["old.pt", "other.pt"] }
+    },
+    {
+      "name": "the model chosen from the list is used when no custom weights file is given",
+      "form": {
+        "customWeightsPath": "   ",
+        "modelWeights": "old.pt",
+        "upstreamDirection": "left",
+        "distanceOffset": 0
+      },
+      "retained": [{ "model": "old.pt" }, { "model": "other.pt" }],
+      "expected": { "model": ["other.pt"] }
+    },
+    {
+      "name": "an empty offset field is not compared and the other settings still are",
+      "form": {
+        "customWeightsPath": "",
+        "modelWeights": "fish.pt",
+        "upstreamDirection": "right",
+        "distanceOffset": { "field": "empty" }
+      },
+      "retained": [{ "upstream_direction": "left", "model": "old.pt", "distance_offset": "2" }],
+      "expected": { "upstream_direction": ["left"], "model": ["old.pt"] }
+    },
+    {
+      "name": "an offset field that is not a number is not compared and the other settings still are",
+      "form": {
+        "customWeightsPath": "",
+        "modelWeights": "fish.pt",
+        "upstreamDirection": "right",
+        "distanceOffset": { "field": "NaN" }
+      },
+      "retained": [{ "upstream_direction": "left", "model": "old.pt", "distance_offset": "2" }],
+      "expected": { "upstream_direction": ["left"], "model": ["old.pt"] }
+    }
+  ]
+}

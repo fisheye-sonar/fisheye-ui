@@ -35,7 +35,14 @@ export function readExistingResults(detail) {
     total: finished + remaining,
     choices,
     defaultChoice: choices.includes(detail?.default_choice) ? detail.default_choice : choices[0],
+    // The settings this job would mix with others in the folder: for
+    // Process remaining, which leaves every finished recording as it is,
+    // and for Overwrite, which counts this job's own again and so leaves
+    // only the others. An older server sends none for an overwrite.
     settingsDifferences: Array.isArray(detail?.settings_differences) ? detail.settings_differences : [],
+    overwriteSettingsDifferences: Array.isArray(detail?.overwrite_settings_differences)
+      ? detail.overwrite_settings_differences
+      : [],
     // Every finished recording in the folder (not only this job's), how
     // many of them have no counts on record, and how many of those this
     // job would process again if it overwrote.
@@ -137,33 +144,140 @@ export function choiceOptions(found) {
   return found.choices.map(value => ({ value, ...all[value] }))
 }
 
-const SETTING_LABELS = {
-  model: 'Model',
-  upstream_direction: 'Upstream direction',
-  distance_offset: 'Distance offset',
+// The settings a results folder should not mix without the user knowing,
+// in the order the warning gives them. Direction comes first: it is the
+// one that changes what a count means. Each has its name, and what mixing
+// two values of it does to the folder.
+const COMPARED_SETTINGS = ['upstream_direction', 'model', 'distance_offset']
+
+const SETTING_WORDS = {
+  upstream_direction: {
+    label: 'Upstream direction',
+    effect: 'The folder total will combine counts made with both directions.',
+  },
+  model: {
+    label: 'Model',
+    effect: 'The folder total will combine counts made by different models.',
+  },
+  distance_offset: {
+    label: 'Distance offset',
+    effect: 'Marks in this folder will be placed at different distances from the fish.',
+  },
 }
 
 function settingValue(setting, value) {
   return setting === 'distance_offset' ? `${value} m` : String(value)
 }
 
-// One line per setting the finished recordings were counted with that
-// differs from this job's. Empty when nothing differs, or nothing is known.
-export function settingsDifferenceLines(differences) {
-  return (differences ?? [])
-    .filter(difference => SETTING_LABELS[difference?.setting] && Array.isArray(difference.earlier))
-    .map(({ setting, new: now, earlier }) =>
-      `${SETTING_LABELS[setting]}: ${settingValue(setting, now)} for this job, ` +
-      `${earlier.map(value => settingValue(setting, value)).join(' and ')} for the finished recordings.`
-    )
+function listed(values) {
+  if (values.length < 3) return values.join(' and ')
+  return `${values.slice(0, -1).join(', ')} and ${values[values.length - 1]}`
 }
 
-export const SETTINGS_DIFFER_NOTE =
-  'The finished recordings were counted with different settings. Processing the remaining files will mix both in one folder and one summary.'
+// A number as the record file writes one, or null. Stricter than Number(),
+// which takes an empty string for 0.
+const NUMBER = /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i
 
-// The warning applies only where two runs end up in one folder.
-export function showsSettingsWarning(choice, differences) {
-  return choice === PROCESS_REMAINING && settingsDifferenceLines(differences).length > 0
+function asNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'string' || !NUMBER.test(value.trim())) return null
+  return Number(value)
+}
+
+// Whether a value on record and this job's are the same setting. An offset
+// is compared as a number, since the record may say 0 where the form says
+// 0.0.
+//
+// This is _same_setting in fisheye_ui/output_paths.py written a second
+// time. The server compares when Start is pressed. The form compares here
+// as its settings are edited, so that the folder is not read again for
+// each change. tests/fixtures/settings_comparison.json holds the cases
+// both are tested against.
+export function isSameSetting(setting, earlier, current) {
+  if (setting === 'distance_offset') {
+    const before = asNumber(earlier)
+    const now = asNumber(current)
+    if (before !== null && now !== null) return Math.abs(before - now) < 1e-9
+  }
+  return String(earlier) === String(current)
+}
+
+// The settings on record for a folder's finished recordings, as the folder
+// check gives them: each distinct value, by setting. Anything missing reads
+// as nothing known, which warns about nothing. An older server sends none.
+export function readKnownSettings(known) {
+  return Object.fromEntries(COMPARED_SETTINGS.map(setting => {
+    const values = Array.isArray(known?.[setting]) ? known[setting] : []
+    return [setting, [...new Set(values.filter(value => typeof value === 'string' && value.trim() !== ''))]]
+  }))
+}
+
+// The settings on record that differ from this job's: one { setting, new,
+// earlier } each, as the server's settings_differences gives them. A
+// setting this job has no value for yet is not compared.
+export function settingsDifferences(known, current) {
+  const differences = []
+  for (const setting of COMPARED_SETTINGS) {
+    const now = current?.[setting]
+    if (now === null || now === undefined) continue
+    const earlier = (known?.[setting] ?? []).filter(value => !isSameSetting(setting, value, now))
+    if (earlier.length > 0) differences.push({ setting, new: now, earlier })
+  }
+  return differences
+}
+
+// The last part of a path, whichever way its slashes lean: the form does
+// not know which system the server is on.
+export function weightsFileName(path) {
+  const parts = String(path ?? '').split(/[\\/]+/).filter(Boolean)
+  return parts.length > 0 ? parts[parts.length - 1] : ''
+}
+
+// This job's settings as the form has them now, named and written as the
+// results folder's record keeps them (see _settings_to_compare in
+// fisheye_ui/routes/jobs.py). Null for one there is nothing to compare for
+// yet.
+export function formSettings({ customWeightsPath, modelWeights, upstreamDirection, distanceOffset }) {
+  // As the job is sent (buildRequest in SubmitForm.jsx): a custom weights
+  // file, if one is given, in place of the model chosen from the list.
+  const weights = String(customWeightsPath ?? '').trim() || modelWeights
+  return {
+    upstream_direction: upstreamDirection || null,
+    // The record keeps the weights file's name, not its path.
+    model: weightsFileName(weights) || null,
+    // Not a number while the field is empty or half typed. Start says so
+    // if it still is not one then.
+    distance_offset: Number.isFinite(distanceOffset) ? distanceOffset : null,
+  }
+}
+
+// The differences that matter for the choice being looked at: the settings
+// of the recordings this job would leave as they are. A new folder mixes
+// nothing.
+export function settingsDifferencesFor(choice, found) {
+  if (choice === PROCESS_REMAINING) return found?.settingsDifferences ?? []
+  if (choice === OVERWRITE) return found?.overwriteSettingsDifferences ?? []
+  return []
+}
+
+// The settings warning: one { setting, title, text } per setting that the
+// recordings this job leaves unchanged were counted with differently, in
+// the order of COMPARED_SETTINGS. Empty when nothing differs, or nothing
+// is known. The wording fits the form and both choices in the dialog.
+export function settingsDifferenceLines(differences) {
+  const known = (differences ?? []).filter(difference =>
+    SETTING_WORDS[difference?.setting] && Array.isArray(difference.earlier) && difference.earlier.length > 0
+  )
+  return COMPARED_SETTINGS
+    .flatMap(setting => known.filter(difference => difference.setting === setting))
+    .map(({ setting, new: now, earlier }) => ({
+      setting,
+      title: `${SETTING_WORDS[setting].label} differs.`,
+      text:
+        `This job uses ${settingValue(setting, now)}. ` +
+        `Recordings this job leaves unchanged use ${listed(earlier.map(value => settingValue(setting, value)))}. ` +
+        SETTING_WORDS[setting].effect,
+    }))
 }
 
 // How the folder's totals stand when some finished recordings have no
@@ -203,6 +317,7 @@ export async function loadFolderCheck(inputPath, outputDir, fetchFn = fetch) {
       unknown: asCount(check?.unknown),
       unknownInInput: asCount(check?.unknown_in_input),
       inputFinished: asCount(check?.input_finished),
+      knownSettings: readKnownSettings(check?.known_settings),
     }
   } catch {
     return null
@@ -215,6 +330,17 @@ export async function loadFolderCheck(inputPath, outputDir, fetchFn = fetch) {
 export function inlineUnknownCountsWarning(check) {
   if (!check || check.inputFinished > 0 || !check.unknown) return null
   return unknownCountsLines(PROCESS_REMAINING, { folderCounts: check })[0]
+}
+
+// The settings warning for the form itself, as differences to pass to
+// settingsDifferenceLines. Like the warning above, only when Start would
+// open no dialog to give it: no input recording is finished, so every
+// finished recording in the folder is one this job leaves as it is.
+// `current` is formSettings() of the form, so the warning follows the
+// settings as they are edited without the folder being read again.
+export function inlineSettingsDifferences(check, current) {
+  if (!check || check.inputFinished > 0) return []
+  return settingsDifferences(check.knownSettings, current)
 }
 
 // Says how many Echotastic files an overwrite will leave alone and why,

@@ -2,6 +2,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -193,12 +194,19 @@ class ExistingResults:
         finished = set(self.finished)
         return [f for f in self.files if f not in finished]
 
+    @cached_property
+    def recording_rows(self) -> List[Dict]:
+        """One row per finished recording in the folder, the job's inputs
+        and any others. Worked out once for a request: the folder's counts
+        and the settings to compare are both read from it."""
+        return self.scan.recording_rows([f.name for f in self.files])
+
     def unknown_counts(self) -> Dict[str, int]:
         """How the folder's totals stand before the job: every finished
         recording in it (not only the job's inputs), how many of them have
         no counts on record, and how many of those are among the job's
         inputs, which an overwrite would count again."""
-        rows = self.scan.recording_rows([f.name for f in self.files])
+        rows = self.recording_rows
         inputs = {f.name for f in self.files}
         unknown = [row for row in rows if row.get("net_count") is None]
         return {
@@ -316,39 +324,68 @@ def _same_setting(setting: str, earlier: str, new: Any) -> bool:
     return str(earlier) == str(new)
 
 
+def known_settings(
+    found: ExistingResults, *, outside_inputs: bool = False
+) -> Dict[str, List[str]]:
+    """The settings the folder's finished recordings were counted with:
+    each distinct value on record, by setting. A setting with no value on
+    record is left out.
+
+    Every finished recording in the folder is read, not only those among
+    the job's inputs: the folder's totals and its summary add them all up,
+    so one counted the other way is mixed in whether or not this job was
+    pointed at it. With outside_inputs, only those that are not among the
+    job's inputs: an overwrite counts its inputs again, so what they were
+    counted with before does not stay in the folder.
+
+    Only settings that are known are given: those in the folder's record
+    file, and those a summary CSV carries. A recording an older version
+    counted has none on record, so it gives nothing to compare. A model is
+    known by its weights file's name alone."""
+    rows = found.recording_rows
+    if outside_inputs:
+        inputs = {file.name for file in found.files}
+        rows = [row for row in rows if row["Source.Name"] not in inputs]
+    known: Dict[str, List[str]] = {}
+    for setting in _COMPARED_SETTINGS:
+        for row in rows:
+            value = row.get(setting)
+            if value in (None, ""):
+                continue
+            values = known.setdefault(setting, [])
+            if value not in values:
+                values.append(value)
+    return known
+
+
 def settings_differences(
-    found: ExistingResults, new_settings: Dict[str, Any]
+    found: ExistingResults,
+    new_settings: Dict[str, Any],
+    *,
+    outside_inputs: bool = False,
 ) -> List[Dict[str, Any]]:
     """The settings the folder's finished recordings were counted with
     that differ from the new job's: one {setting, new, earlier} each, where
     earlier lists the other values found.
 
-    Every finished recording in the folder is compared, not only those
-    among the job's inputs: the folder's totals and its summary add them
-    all up, so one counted the other way is mixed in whether or not this
-    job was pointed at it.
+    Which recordings are compared, and what is known of them, is as for
+    known_settings. Two different weights files of one name compare equal.
 
-    Only settings that are known are compared: those in the folder's
-    record file, and those a summary CSV carries. A recording an older
-    version counted has none on record, so it gives nothing to compare. A
-    model is known by its weights file's name alone: two different files
-    of one name compare equal."""
-    known = {
-        row["Source.Name"]: row
-        for row in found.scan.recording_rows([file.name for file in found.files])
-    }
+    The form makes the same comparison itself, from known_settings, to warn
+    before Start is pressed (settingsDifferences in the frontend's
+    existingResultsUtils.js). tests/fixtures/settings_comparison.json holds
+    the cases both are tested against."""
+    known = known_settings(found, outside_inputs=outside_inputs)
     differences = []
     for setting in _COMPARED_SETTINGS:
         new = new_settings.get(setting)
         if new is None:
             continue
-        earlier = []
-        for settings in known.values():
-            value = settings.get(setting)
-            if value in (None, "") or _same_setting(setting, value, new):
-                continue
-            if value not in earlier:
-                earlier.append(value)
+        earlier = [
+            value
+            for value in known.get(setting, [])
+            if not _same_setting(setting, value, new)
+        ]
         if earlier:
             differences.append({"setting": setting, "new": new, "earlier": earlier})
     return differences

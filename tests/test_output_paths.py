@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from fisheye_ui.output_paths import (
     _engine_ignores,
     discover_inputs,
     find_existing_results,
+    known_settings,
     next_available_output_dir,
     reserve_new_output_dir,
     settings_differences,
@@ -590,3 +592,131 @@ class TestSettingsDifferences:
             _record_row("b.aris", status="failed", model="old.pt"),
         )
         assert settings_differences(found, self.NEW) == []
+
+    def test_an_overwrite_is_compared_with_the_recordings_it_leaves_alone(
+        self, tmp_path
+    ):
+        """An overwrite counts the job's own recordings again, so what they
+        were counted with before does not stay in the folder."""
+        self._found(tmp_path, _record_row("a.aris", upstream_direction="right"))
+        ProcessedFilesRecord(tmp_path / "out").add(
+            _record_row("elsewhere.aris", model="old.pt")
+        )
+        found = find_existing_results(tmp_path, tmp_path / "out")
+
+        assert settings_differences(found, self.NEW) == [
+            {"setting": "model", "new": "model.pt", "earlier": ["old.pt"]},
+            {"setting": "upstream_direction", "new": "left", "earlier": ["right"]},
+        ]
+        assert settings_differences(found, self.NEW, outside_inputs=True) == [
+            {"setting": "model", "new": "model.pt", "earlier": ["old.pt"]},
+        ]
+
+    def test_an_overwrite_of_everything_finished_has_nothing_to_compare(self, tmp_path):
+        found = self._found(
+            tmp_path,
+            _record_row("a.aris", upstream_direction="right"),
+            _record_row("b.aris", model="old.pt"),
+        )
+        assert settings_differences(found, self.NEW, outside_inputs=True) == []
+
+
+class TestKnownSettings:
+    """What the form is given to compare with its own settings."""
+
+    def _folder(self, tmp_path, *rows):
+        out = tmp_path / "out"
+        out.mkdir()
+        record = ProcessedFilesRecord(out)
+        for row in rows:
+            record.add(row)
+        return out
+
+    def test_each_distinct_value_on_record_by_setting(self, tmp_path):
+        out = self._folder(
+            tmp_path,
+            _record_row("a.aris"),
+            _record_row("b.aris", model="old.pt", upstream_direction="right"),
+            _record_row("c.aris", model="old.pt", distance_offset=1.5),
+            _record_row("d.aris", status="failed", model="never-finished.pt"),
+        )
+        assert known_settings(find_existing_results(tmp_path, out)) == {
+            "model": ["model.pt", "old.pt"],
+            "upstream_direction": ["left", "right"],
+            "distance_offset": ["0.0", "1.5"],
+        }
+
+    def test_a_setting_with_nothing_on_record_is_left_out(self, tmp_path):
+        out = self._folder(
+            tmp_path, _record_row("a.aris", model="", distance_offset="")
+        )
+        (out / "FCe_older_ID_.txt").write_text("from an older version")
+
+        found = find_existing_results(tmp_path, out)
+
+        assert len(found.recording_rows) == 2
+        assert known_settings(found) == {"upstream_direction": ["left"]}
+
+    def test_only_the_recordings_outside_the_job_on_request(self, tmp_path):
+        (tmp_path / "a.aris").write_text("data")
+        out = self._folder(
+            tmp_path,
+            _record_row("a.aris", upstream_direction="right"),
+            _record_row("elsewhere.aris"),
+        )
+        found = find_existing_results(tmp_path, out)
+
+        assert known_settings(found)["upstream_direction"] == ["right", "left"]
+        assert known_settings(found, outside_inputs=True)["upstream_direction"] == [
+            "left"
+        ]
+
+    def test_the_folder_is_read_once_for_a_request(self, tmp_path, monkeypatch):
+        (tmp_path / "a.aris").write_text("data")
+        out = self._folder(tmp_path, _record_row("a.aris"))
+        found = find_existing_results(tmp_path, out)
+        read = []
+        real = found.scan.recording_rows
+        monkeypatch.setattr(
+            found.scan,
+            "recording_rows",
+            lambda names=(): read.append(1) or real(names),
+        )
+
+        found.unknown_counts()
+        known_settings(found)
+        settings_differences(found, {"model": "other.pt"})
+        settings_differences(found, {"model": "other.pt"}, outside_inputs=True)
+
+        assert len(read) == 1
+
+
+_SETTINGS_CASES = json.loads(
+    (Path(__file__).parent / "fixtures" / "settings_comparison.json").read_text(
+        encoding="utf-8"
+    )
+)
+_NOT_ON_RECORD = {"model": "", "upstream_direction": "", "distance_offset": ""}
+
+
+class TestSettingsComparisonCases:
+    """The cases the form's own comparison is tested against too (see the
+    fixture): the two are one rule written twice."""
+
+    @pytest.mark.parametrize(
+        "case", _SETTINGS_CASES["comparisons"], ids=lambda case: case["name"]
+    )
+    def test_the_values_that_differ(self, tmp_path, case):
+        out = tmp_path / "out"
+        out.mkdir()
+        record = ProcessedFilesRecord(out)
+        for number, settings in enumerate(case["retained"]):
+            record.add(
+                _record_row(f"earlier-{number}.aris", **{**_NOT_ON_RECORD, **settings})
+            )
+        found = find_existing_results(tmp_path, out)
+        assert len(found.recording_rows) == len(case["retained"])
+
+        differences = settings_differences(found, case["current"])
+
+        assert {d["setting"]: d["earlier"] for d in differences} == case["expected"]
